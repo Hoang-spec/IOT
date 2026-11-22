@@ -11,7 +11,8 @@ const require = createRequire(import.meta.url)
 const topic = process.env.HOME_TOPIC ?? 'nhathongminh/esp32-ec2d91386fb37524'
 const remoteUrl = process.env.MQTT_REMOTE ?? 'mqtt://broker.hivemq.com:1883'
 const mqttPort = Number(process.env.MQTT_PORT ?? 1883)
-const webPort = Number(process.env.WEB_PORT ?? 5173)
+const webPort = Number(process.env.PORT ?? process.env.WEB_PORT ?? 5173)
+const webHost = process.env.WEB_HOST ?? '0.0.0.0'
 const mqttHost = process.env.MQTT_HOST ?? '127.0.0.1'
 const stateTopic = topic + '/state'
 const commandTopic = topic + '/cmd/+'
@@ -51,7 +52,12 @@ const http = createHttpServer(async (req, res) => {
 
 const ws = new WebSocketServer({ noServer: true, maxPayload: 16384 })
 http.on('upgrade', (request, socket, head) => {
-  const validOrigin = request.headers.origin === 'http://' + request.headers.host
+  // Native React Native WebSocket clients do not send a browser Origin header.
+  // Browser clients must still match the local host to avoid cross-site access.
+  let validOrigin = true
+  if (request.headers.origin) {
+    try { validOrigin = new URL(request.headers.origin).host === request.headers.host } catch { validOrigin = false }
+  }
   if (request.url !== '/mqtt' || !validOrigin) {
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
     return
@@ -92,6 +98,6 @@ tcp.listen(mqttPort, mqttHost, () => {
   console.log('Broker MQTT: mqtt://%s:%s · %s', mqttHost, mqttPort, topic)
   if (remoteUrl) startBridge()
 })
-http.listen(webPort, '127.0.0.1', () => {
-  console.log('Giao diện: http://localhost:%s', webPort)
+http.listen(webPort, webHost, () => {
+  console.log('Giao diện: http://%s:%s', webHost, webPort)
 })

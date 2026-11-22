@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: nha-thong-minh-mqtt
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /config.json
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: HOME_TOPIC
+        value: nhathongminh/esp32-ec2d91386fb37524
+      - key: MQTT_REMOTE
+        value: mqtt://broker.hivemq.com:1883

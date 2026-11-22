@@ -7,6 +7,18 @@ let state = null
 let pendingCommand = null
 const activity = []
 byId('today').textContent = new Intl.DateTimeFormat('vi-VN', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date())
+const sceneButtons = [...document.querySelectorAll('[data-scene]')]
+const automations = [...document.querySelectorAll('[data-automation]')]
+const savedScene = localStorage.getItem('homehub-scene')
+if (savedScene) document.querySelector(`[data-scene="${savedScene}"]`)?.classList.add('active')
+for (const input of automations) {
+  const saved = localStorage.getItem('homehub-auto-' + input.dataset.automation)
+  if (saved !== null) input.checked = saved === 'true'
+  input.addEventListener('change', () => {
+    localStorage.setItem('homehub-auto-' + input.dataset.automation, String(input.checked))
+    addActivity((input.checked ? 'Đã bật' : 'Đã tắt') + ' tự động hóa: ' + input.dataset.automation)
+  })
+}
 
 function addActivity(message) {
   activity.unshift({ message, time: new Date() })
@@ -78,10 +90,41 @@ async function start() {
   const response = await fetch('/config.json')
   if (!response.ok) throw new Error('Không tải được cấu hình broker')
   const { topic } = await response.json()
-  const client = window.mqtt.connect('ws://' + location.host + '/mqtt', {
+  const websocketProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const client = window.mqtt.connect(websocketProtocol + '//' + location.host + '/mqtt', {
     protocolVersion: 4, keepalive: 20, reconnectPeriod: 2000, queueQoSZero: false,
   })
   const stateTopic = topic + '/state'
+  const publishCommand = (device, value) => {
+    if (!client.connected) return false
+    client.publish(topic + '/cmd/' + device, value, { qos: 0, retain: false })
+    return true
+  }
+  const scenes = {
+    home: [['lamp', 'AUTO'], ['fan', 'AUTO']],
+    away: [['lamp', 'OFF'], ['fan', 'OFF'], ['door', 'CLOSE']],
+    night: [['lamp', 'AUTO'], ['fan', 'OFF']],
+    relax: [['lamp', 'ON'], ['fan', 'AUTO']],
+  }
+  for (const sceneButton of sceneButtons) sceneButton.addEventListener('click', () => {
+    if (!client.connected) { byId('feedback').textContent = 'Hãy kết nối ESP32 trước khi dùng ngữ cảnh.'; return }
+    const name = sceneButton.dataset.scene
+    scenes[name].forEach(([device, value]) => publishCommand(device, value))
+    sceneButtons.forEach((button) => button.classList.toggle('active', button === sceneButton))
+    localStorage.setItem('homehub-scene', name)
+    byId('scene-status').textContent = 'Đang dùng: ' + sceneButton.querySelector('strong').textContent
+    byId('feedback').textContent = 'Đã áp dụng ngữ cảnh ' + sceneButton.querySelector('strong').textContent + '.'
+    addActivity('Áp dụng ngữ cảnh ' + sceneButton.querySelector('strong').textContent)
+  })
+  byId('add-reminder').addEventListener('click', () => {
+    const reminder = window.prompt('Nhập nội dung nhắc nhở cho ngôi nhà:')
+    if (!reminder?.trim()) return
+    const reminders = JSON.parse(localStorage.getItem('homehub-reminders') || '[]')
+    reminders.unshift({ text: reminder.trim(), created: new Date().toISOString() })
+    localStorage.setItem('homehub-reminders', JSON.stringify(reminders.slice(0, 10)))
+    addActivity('Đã thêm nhắc nhở: ' + reminder.trim())
+    byId('feedback').textContent = 'Đã lưu nhắc nhở trên thiết bị này.'
+  })
   client.on('connect', () => {
     client.subscribe(stateTopic)
     render(client)

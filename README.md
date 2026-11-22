@@ -17,6 +17,10 @@ Wokwi trên web dùng Public Gateway nên ESP32 không thể truy cập localhos
 
 Mở [http://localhost:5173](http://localhost:5173). Trang sẽ báo **Broker đã kết nối** và **Đang chờ ESP32**. Các nút được bật khi nhận được dữ liệu mới từ ESP32.
 
+### Mở giao diện trên điện thoại
+
+Cho điện thoại và máy chạy server kết nối cùng mạng Wi-Fi. Dừng server, sau đó chạy `WEB_HOST=0.0.0.0 npm start` trên Ubuntu. Xem địa chỉ IP của máy bằng `hostname -I`, rồi mở `http://<IP-của-máy>:5173` trên điện thoại. Ví dụ, nếu IP là `192.168.1.10`, mở `http://192.168.1.10:5173`. Cấu hình này cho phép các thiết bị trong mạng truy cập giao diện và broker WebSocket, vì vậy chỉ dùng trên mạng bạn tin cậy.
+
 ## 3. Mở ESP32 DevKit trên Wokwi
 
 1. Mở [dự án ESP32 mới trên Wokwi](https://wokwi.com/projects/new/esp32?template=esp32).
@@ -52,3 +56,13 @@ Kết nối MQTT TCP tới host `127.0.0.1`, port `1883`, bỏ trống username 
 Gửi lệnh với QoS 0 và Retain tắt. Khi nhiều nhóm dùng chung bản ZIP, đổi tiền tố cho từng nhóm trong sketch và chạy `HOME_TOPIC='nhathongminh/ma-nhom-rieng' npm start` với cùng tiền tố.
 
 Để chạy hoàn toàn nội bộ, dùng `MQTT_REMOTE= npm start` trên Ubuntu. Nếu muốn dùng Wokwi với broker nội bộ, cần cấu hình [Wokwi Private Gateway](https://docs.wokwi.com/guides/esp32-wifi#the-private-gateway) và đổi `MQTT_HOST` trong sketch thành `host.wokwi.internal`. Với luồng mô phỏng mặc định, giữ nguyên cấu hình.
+
+## Ứng dụng React Native cho điện thoại
+
+Ứng dụng mobile nằm trong thư mục `mobile/`. Xem hướng dẫn tại `mobile/README.md`. Trên điện thoại, dùng địa chỉ WebSocket dạng `ws://IP_MAY_CHAY_BROKER:5173/mqtt`; không dùng `localhost` vì đó là chính điện thoại.
+
+## Deploy web lên Render
+
+Repository đã có `render.yaml`. Tạo Web Service từ repository này trên Render, hoặc chọn Blueprint để Render đọc file đó. Render sẽ chạy `npm ci` rồi `npm start`; server tự dùng `PORT` của Render và bind trên `0.0.0.0`. Sau khi deploy, mở URL `https://<ten-service>.onrender.com`.
+
+Trang web và MQTT WebSocket dùng cùng URL Render: frontend tự kết nối `wss://<ten-service>.onrender.com/mqtt`. Wokwi vẫn đi qua `MQTT_REMOTE`. Cổng MQTT TCP `1883` chỉ dành cho local/private, không dùng URL `mqtt://<ten-service>.onrender.com:1883`.

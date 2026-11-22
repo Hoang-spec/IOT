@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
-  "scripts": { "start": "node broker/server.mjs" },
+  "scripts": { "start": "node broker/server.mjs", "mobile": "npm --prefix mobile start" },
   "dependencies": {
     "aedes": "0.51.3",
     "mqtt": "5.16.1",
