@@ -66,3 +66,5 @@ Gửi lệnh với QoS 0 và Retain tắt. Khi nhiều nhóm dùng chung bản Z
 Repository đã có `render.yaml`. Tạo Web Service từ repository này trên Render, hoặc chọn Blueprint để Render đọc file đó. Render sẽ chạy `npm ci` rồi `npm start`; server tự dùng `PORT` của Render và bind trên `0.0.0.0`. Sau khi deploy, mở URL `https://<ten-service>.onrender.com`.
 
 Trang web và MQTT WebSocket dùng cùng URL Render: frontend tự kết nối `wss://<ten-service>.onrender.com/mqtt`. Wokwi vẫn đi qua `MQTT_REMOTE`. Cổng MQTT TCP `1883` chỉ dành cho local/private, không dùng URL `mqtt://<ten-service>.onrender.com:1883`.
+
+API đăng nhập của app React Native gồm `/api/register`, `/api/login` và `/api/pair`. Sau khi deploy, mã ghép nối được in trong log server. Bản hiện tại lưu tài khoản trong bộ nhớ tiến trình để thử nghiệm; cần thêm PostgreSQL trước khi dùng thật vì Render có thể khởi động lại service.

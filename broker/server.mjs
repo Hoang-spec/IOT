@@ -3,6 +3,7 @@ import { createServer as createTcpServer } from 'node:net'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 import aedes from 'aedes'
 import mqtt from 'mqtt'
 import { WebSocketServer, createWebSocketStream } from 'ws'
@@ -18,6 +19,28 @@ const stateTopic = topic + '/state'
 const commandTopic = topic + '/cmd/+'
 const broker = aedes()
 const tcp = createTcpServer(broker.handle)
+const users = new Map()
+const pairingCode = process.env.PAIRING_CODE ?? 'HOME-8F42K'
+const pairingTopic = topic
+
+function passwordHash(password, salt = randomBytes(16).toString('hex')) {
+  return { salt, hash: scryptSync(password, salt, 64).toString('hex') }
+}
+function passwordMatches(password, stored) {
+  const actual = scryptSync(password, stored.salt, 64)
+  const expected = Buffer.from(stored.hash, 'hex')
+  return actual.length === expected.length && timingSafeEqual(actual, expected)
+}
+function json(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+  res.end(JSON.stringify(value))
+}
+async function readJson(req) {
+  let body = ''
+  for await (const chunk of req) body += chunk
+  if (body.length > 8192) throw new Error('Payload quá lớn')
+  return JSON.parse(body || '{}')
+}
 
 const pages = new Map([
   ['/', ['text/html; charset=utf-8', new URL('../frontend/index.html', import.meta.url)]],
@@ -26,10 +49,33 @@ const pages = new Map([
   ['/vendor/mqtt.js', ['text/javascript; charset=utf-8', resolve(require.resolve('mqtt/package.json'), '../dist/mqtt.min.js')]],
 ])
 const http = createHttpServer(async (req, res) => {
-  if (req.method !== 'GET') {
-    res.writeHead(405).end()
-    return
+  if (req.url === '/api/register' && req.method === 'POST') {
+    try {
+      const { email, password } = await readJson(req)
+      const normalizedEmail = String(email ?? '').trim().toLowerCase()
+      if (!/^\S+@\S+\.\S+$/.test(normalizedEmail) || String(password ?? '').length < 6) return json(res, 400, { error: 'Email không hợp lệ hoặc mật khẩu dưới 6 ký tự.' })
+      if (users.has(normalizedEmail)) return json(res, 409, { error: 'Email đã được đăng ký.' })
+      users.set(normalizedEmail, passwordHash(String(password)))
+      return json(res, 201, { email: normalizedEmail })
+    } catch { return json(res, 400, { error: 'Dữ liệu đăng ký không hợp lệ.' }) }
   }
+  if (req.url === '/api/login' && req.method === 'POST') {
+    try {
+      const { email, password } = await readJson(req)
+      const normalizedEmail = String(email ?? '').trim().toLowerCase()
+      const stored = users.get(normalizedEmail)
+      if (!stored || !passwordMatches(String(password ?? ''), stored)) return json(res, 401, { error: 'Email hoặc mật khẩu không đúng.' })
+      return json(res, 200, { email: normalizedEmail })
+    } catch { return json(res, 400, { error: 'Dữ liệu đăng nhập không hợp lệ.' }) }
+  }
+  if (req.url === '/api/pair' && req.method === 'POST') {
+    try {
+      const { code } = await readJson(req)
+      if (String(code ?? '').trim().toUpperCase() !== pairingCode.toUpperCase()) return json(res, 401, { error: 'Mã ghép nối không đúng.' })
+      return json(res, 200, { topic: pairingTopic, name: 'Nhà ESP32' })
+    } catch { return json(res, 400, { error: 'Mã ghép nối không hợp lệ.' }) }
+  }
+  if (req.method !== 'GET') return res.writeHead(405).end()
   if (req.url === '/config.json') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
     res.end(JSON.stringify({ topic, remote: remoteUrl || null }))
@@ -100,4 +146,5 @@ tcp.listen(mqttPort, mqttHost, () => {
 })
 http.listen(webPort, webHost, () => {
   console.log('Giao diện: http://%s:%s', webHost, webPort)
+  console.log('Mã ghép nối demo: %s · topic: %s', pairingCode, pairingTopic)
 })
