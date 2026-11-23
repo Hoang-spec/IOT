@@ -21,6 +21,12 @@ const broker = aedes()
 const tcp = createTcpServer(broker.handle)
 const users = new Map()
 const sessions = new Map()
+const userHomes = new Map()
+const events = []
+let latestState = null
+let localBridge = null
+let remoteBridge = null
+let remoteConnected = false
 const pairingCode = process.env.PAIRING_CODE ?? 'HOME-8F42K'
 const pairingTopic = topic
 
@@ -46,6 +52,14 @@ function authenticatedEmail(req) {
   if (!value.startsWith('Bearer ')) return null
   return sessions.get(value.slice(7).trim()) ?? null
 }
+function addEvent(message) {
+  events.unshift({ message, at: new Date().toISOString() })
+  events.splice(50)
+}
+function pairedEmail(req) {
+  const email = authenticatedEmail(req)
+  return email && userHomes.has(email) ? email : null
+}
 const openApi = {
   openapi: '3.0.3', info: { title: 'HomeHub Auth API', version: '1.0.0', description: 'Đăng ký, đăng nhập và ghép nối ứng dụng với ESP32/Wokwi.' },
   servers: [{ url: '/' }],
@@ -58,7 +72,15 @@ const openApi = {
     '/api/register': { post: { summary: 'Đăng ký tài khoản', requestBody: { required: true, content: { 'application/json': { schema: { '$ref': '#/components/schemas/Credentials' } } } }, responses: { 201: { description: 'Đã tạo tài khoản', content: { 'application/json': { schema: { '$ref': '#/components/schemas/AuthResponse' } } } }, 400: { description: 'Dữ liệu không hợp lệ' }, 409: { description: 'Email đã tồn tại' } } } },
     '/api/login': { post: { summary: 'Đăng nhập', requestBody: { required: true, content: { 'application/json': { schema: { '$ref': '#/components/schemas/Credentials' } } } }, responses: { 200: { description: 'Đăng nhập thành công', content: { 'application/json': { schema: { '$ref': '#/components/schemas/AuthResponse' } } } }, 401: { description: 'Sai thông tin' } } } },
     '/api/me': { get: { summary: 'Kiểm tra phiên đăng nhập', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Tài khoản hiện tại' }, 401: { description: 'Chưa đăng nhập' } } } },
+    '/api/logout': { post: { summary: 'Đăng xuất', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Đã đăng xuất' } } } },
     '/api/pair': { post: { summary: 'Ghép nối với nhà ESP32/Wokwi', security: [{ bearerAuth: [] }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['code'], properties: { code: { type: 'string', example: 'HOME-8F42K' } } } } } }, responses: { 200: { description: 'Ghép nối thành công', content: { 'application/json': { schema: { '$ref': '#/components/schemas/PairResponse' } } } }, 401: { description: 'Mã hoặc token không đúng' } } } },
+    '/api/pair/status': { get: { summary: 'Trạng thái ghép nối', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Thông tin ghép nối' } } } },
+    '/api/home': { get: { summary: 'Thông tin ngôi nhà', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Thông tin ngôi nhà' } } } },
+    '/api/devices': { get: { summary: 'Danh sách thiết bị', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Danh sách thiết bị' } } } },
+    '/api/state': { get: { summary: 'Trạng thái mới nhất từ ESP32', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Dữ liệu cảm biến và thiết bị' } } } },
+    '/api/events': { get: { summary: 'Nhật ký hoạt động', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Danh sách sự kiện' } } } },
+    '/api/command': { post: { summary: 'Gửi lệnh đến ESP32', security: [{ bearerAuth: [] }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['device', 'value'], properties: { device: { type: 'string', enum: ['lamp', 'fan', 'door'] }, value: { type: 'string', enum: ['AUTO', 'ON', 'OFF', 'OPEN', 'CLOSE'] } } } } } }, responses: { 202: { description: 'Đã đưa lệnh vào broker' }, 400: { description: 'Lệnh không hợp lệ' }, 503: { description: 'Bridge chưa kết nối' } } } },
+    '/api/health': { get: { summary: 'Health check', responses: { 200: { description: 'Dịch vụ hoạt động' } } } },
   },
 }
 async function readJson(req) {
@@ -82,6 +104,7 @@ const http = createHttpServer(async (req, res) => {
       if (!/^\S+@\S+\.\S+$/.test(normalizedEmail) || String(password ?? '').length < 6) return json(res, 400, { error: 'Email không hợp lệ hoặc mật khẩu dưới 6 ký tự.' })
       if (users.has(normalizedEmail)) return json(res, 409, { error: 'Email đã được đăng ký.' })
       users.set(normalizedEmail, passwordHash(String(password)))
+      addEvent(`Đăng ký tài khoản ${normalizedEmail}`)
       return json(res, 201, { email: normalizedEmail, accessToken: createSession(normalizedEmail) })
     } catch { return json(res, 400, { error: 'Dữ liệu đăng ký không hợp lệ.' }) }
   }
@@ -91,6 +114,7 @@ const http = createHttpServer(async (req, res) => {
       const normalizedEmail = String(email ?? '').trim().toLowerCase()
       const stored = users.get(normalizedEmail)
       if (!stored || !passwordMatches(String(password ?? ''), stored)) return json(res, 401, { error: 'Email hoặc mật khẩu không đúng.' })
+      addEvent(`Đăng nhập ${normalizedEmail}`)
       return json(res, 200, { email: normalizedEmail, accessToken: createSession(normalizedEmail) })
     } catch { return json(res, 400, { error: 'Dữ liệu đăng nhập không hợp lệ.' }) }
   }
@@ -98,14 +122,57 @@ const http = createHttpServer(async (req, res) => {
     const email = authenticatedEmail(req)
     return email ? json(res, 200, { email }) : json(res, 401, { error: 'Cần đăng nhập.' })
   }
+  if (req.url === '/api/logout' && req.method === 'POST') {
+    const token = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim()
+    sessions.delete(token)
+    return json(res, 200, { ok: true })
+  }
   if (req.url === '/api/pair' && req.method === 'POST') {
     try {
       const email = authenticatedEmail(req)
       if (!email) return json(res, 401, { error: 'Cần đăng nhập trước khi ghép nối.' })
       const { code } = await readJson(req)
       if (String(code ?? '').trim().toUpperCase() !== pairingCode.toUpperCase()) return json(res, 401, { error: 'Mã ghép nối không đúng.' })
+      userHomes.set(email, pairingTopic)
+      addEvent(`${email} ghép nối Nhà ESP32`)
       return json(res, 200, { topic: pairingTopic, name: 'Nhà ESP32', email })
     } catch { return json(res, 400, { error: 'Mã ghép nối không hợp lệ.' }) }
+  }
+  if (req.url === '/api/pair/status' && req.method === 'GET') {
+    const email = authenticatedEmail(req)
+    if (!email) return json(res, 401, { error: 'Cần đăng nhập.' })
+    return json(res, 200, { paired: userHomes.has(email), topic: userHomes.get(email) ?? null, name: userHomes.has(email) ? 'Nhà ESP32' : null })
+  }
+  if (req.url === '/api/home' && req.method === 'GET') {
+    const email = pairedEmail(req)
+    if (!email) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
+    return json(res, 200, { name: 'Nhà ESP32', topic: userHomes.get(email), online: remoteConnected, lastStateAt: latestState?.at ?? null })
+  }
+  if (req.url === '/api/devices' && req.method === 'GET') {
+    if (!pairedEmail(req)) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
+    return json(res, 200, { devices: [{ id: 'lamp', name: 'Đèn thông minh', commands: ['AUTO', 'ON', 'OFF'] }, { id: 'fan', name: 'Quạt thông minh', commands: ['AUTO', 'ON', 'OFF'] }, { id: 'door', name: 'Cửa ra vào', commands: ['OPEN', 'CLOSE'] }] })
+  }
+  if (req.url === '/api/state' && req.method === 'GET') {
+    if (!pairedEmail(req)) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
+    return latestState ? json(res, 200, latestState) : json(res, 200, { available: false, message: 'Chưa nhận trạng thái từ ESP32.' })
+  }
+  if (req.url === '/api/events' && req.method === 'GET') {
+    if (!authenticatedEmail(req)) return json(res, 401, { error: 'Cần đăng nhập.' })
+    return json(res, 200, { events })
+  }
+  if (req.url === '/api/health' && req.method === 'GET') return json(res, 200, { ok: true, mqttRemote: remoteConnected, stateAvailable: Boolean(latestState), uptime: process.uptime() })
+  if (req.url === '/api/command' && req.method === 'POST') {
+    const email = pairedEmail(req)
+    if (!email) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
+    try {
+      const { device, value } = await readJson(req)
+      const valid = { lamp: ['AUTO', 'ON', 'OFF'], fan: ['AUTO', 'ON', 'OFF'], door: ['OPEN', 'CLOSE'] }
+      if (!valid[device]?.includes(value)) return json(res, 400, { error: 'device/value không hợp lệ.' })
+      if (!localBridge?.connected) return json(res, 503, { error: 'Bridge MQTT nội bộ chưa kết nối.' })
+      localBridge.publish(`${topic}/cmd/${device}`, value)
+      addEvent(`${email} gửi lệnh ${device}:${value}`)
+      return json(res, 202, { accepted: true, device, value })
+    } catch { return json(res, 400, { error: 'Dữ liệu lệnh không hợp lệ.' }) }
   }
   if (req.url === '/openapi.json' && req.method === 'GET') return json(res, 200, openApi)
   if ((req.url === '/docs' || req.url === '/docs/' || req.url === '/swagger' || req.url === '/swagger/') && req.method === 'GET') {
@@ -155,9 +222,12 @@ function startBridge() {
   const localHost = mqttHost === '0.0.0.0' ? '127.0.0.1' : mqttHost
   const local = mqtt.connect('mqtt://' + localHost + ':' + mqttPort, options)
   const remote = mqtt.connect(remoteUrl, options)
+  localBridge = local
+  remoteBridge = remote
 
   local.on('connect', () => local.subscribe(commandTopic))
   remote.on('connect', () => {
+    remoteConnected = true
     console.log('Bridge MQTT đã kết nối: %s', remoteUrl)
     remote.subscribe(stateTopic)
   })
@@ -165,10 +235,14 @@ function startBridge() {
     if (remote.connected && !packet.retain) remote.publish(destination, payload)
   })
   remote.on('message', (destination, payload, packet) => {
+    if (destination === stateTopic) {
+      try { latestState = { ...JSON.parse(payload.toString()), at: new Date().toISOString() } } catch { latestState = null }
+    }
     if (local.connected && !packet.retain) local.publish(destination, payload)
   })
   local.on('error', (error) => console.error('Bridge nội bộ:', error.message))
   remote.on('error', (error) => console.error('Bridge Wokwi:', error.message || error.code || error))
+  remote.on('close', () => { remoteConnected = false })
 }
 
 for (const server of [tcp, http]) {
