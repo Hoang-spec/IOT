@@ -24,6 +24,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('home')
   const [authMode, setAuthMode] = useState('login')
   const [user, setUser] = useState(null)
+  const [authToken, setAuthToken] = useState('')
   const [paired, setPaired] = useState(null)
   const [authBusy, setAuthBusy] = useState(false)
   const [authError, setAuthError] = useState('')
@@ -51,20 +52,22 @@ export default function App() {
   const statusText = connected ? (state ? 'ESP32 đang hoạt động' : 'Broker đã kết nối · Đang chờ ESP32') : 'Chưa kết nối broker'
   const sensor = useMemo(() => state || {}, [state])
 
-  const apiPost = async (path, body) => {
-    const response = await fetch(DEFAULT_API + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  const apiPost = async (path, body, token = authToken) => {
+    const headers = { 'Content-Type': 'application/json' }
+    if (token) headers.Authorization = `Bearer ${token}`
+    const response = await fetch(DEFAULT_API + path, { method: 'POST', headers, body: JSON.stringify(body) })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || 'Không thể kết nối máy chủ.')
     return data
   }
   const authenticate = async (email, password) => {
     setAuthBusy(true); setAuthError('')
-    try { const data = await apiPost(authMode === 'login' ? '/api/login' : '/api/register', { email, password }); setUser(data.email); if (authMode === 'register') setAuthMode('login') }
+    try { const data = await apiPost(authMode === 'login' ? '/api/login' : '/api/register', { email, password }); setUser(data.email); setAuthToken(data.accessToken); if (authMode === 'register') setAuthMode('login') }
     catch (error) { setAuthError(error.message) } finally { setAuthBusy(false) }
   }
   const pairHome = async (code) => {
     setAuthBusy(true); setAuthError('')
-    try { const data = await apiPost('/api/pair', { code }); setPaired(data); setTopic(data.topic); setUser(user) }
+    try { const data = await apiPost('/api/pair', { code }, authToken); setPaired(data); setTopic(data.topic); setUser(user) }
     catch (error) { setAuthError(error.message) } finally { setAuthBusy(false) }
   }
 

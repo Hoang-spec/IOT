@@ -20,6 +20,7 @@ const commandTopic = topic + '/cmd/+'
 const broker = aedes()
 const tcp = createTcpServer(broker.handle)
 const users = new Map()
+const sessions = new Map()
 const pairingCode = process.env.PAIRING_CODE ?? 'HOME-8F42K'
 const pairingTopic = topic
 
@@ -34,6 +35,31 @@ function passwordMatches(password, stored) {
 function json(res, status, value) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
   res.end(JSON.stringify(value))
+}
+function createSession(email) {
+  const token = randomBytes(32).toString('hex')
+  sessions.set(token, email)
+  return token
+}
+function authenticatedEmail(req) {
+  const value = req.headers.authorization ?? ''
+  if (!value.startsWith('Bearer ')) return null
+  return sessions.get(value.slice(7).trim()) ?? null
+}
+const openApi = {
+  openapi: '3.0.3', info: { title: 'HomeHub Auth API', version: '1.0.0', description: 'Đăng ký, đăng nhập và ghép nối ứng dụng với ESP32/Wokwi.' },
+  servers: [{ url: '/' }],
+  components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'token' } }, schemas: {
+    Credentials: { type: 'object', required: ['email', 'password'], properties: { email: { type: 'string', format: 'email' }, password: { type: 'string', minLength: 6 } } },
+    AuthResponse: { type: 'object', properties: { email: { type: 'string' }, accessToken: { type: 'string' } } },
+    PairResponse: { type: 'object', properties: { topic: { type: 'string' }, name: { type: 'string' } } },
+  } },
+  paths: {
+    '/api/register': { post: { summary: 'Đăng ký tài khoản', requestBody: { required: true, content: { 'application/json': { schema: { '$ref': '#/components/schemas/Credentials' } } } }, responses: { 201: { description: 'Đã tạo tài khoản', content: { 'application/json': { schema: { '$ref': '#/components/schemas/AuthResponse' } } } }, 400: { description: 'Dữ liệu không hợp lệ' }, 409: { description: 'Email đã tồn tại' } } } },
+    '/api/login': { post: { summary: 'Đăng nhập', requestBody: { required: true, content: { 'application/json': { schema: { '$ref': '#/components/schemas/Credentials' } } } }, responses: { 200: { description: 'Đăng nhập thành công', content: { 'application/json': { schema: { '$ref': '#/components/schemas/AuthResponse' } } } }, 401: { description: 'Sai thông tin' } } } },
+    '/api/me': { get: { summary: 'Kiểm tra phiên đăng nhập', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Tài khoản hiện tại' }, 401: { description: 'Chưa đăng nhập' } } } },
+    '/api/pair': { post: { summary: 'Ghép nối với nhà ESP32/Wokwi', security: [{ bearerAuth: [] }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['code'], properties: { code: { type: 'string', example: 'HOME-8F42K' } } } } } }, responses: { 200: { description: 'Ghép nối thành công', content: { 'application/json': { schema: { '$ref': '#/components/schemas/PairResponse' } } } }, 401: { description: 'Mã hoặc token không đúng' } } } },
+  },
 }
 async function readJson(req) {
   let body = ''
@@ -56,7 +82,7 @@ const http = createHttpServer(async (req, res) => {
       if (!/^\S+@\S+\.\S+$/.test(normalizedEmail) || String(password ?? '').length < 6) return json(res, 400, { error: 'Email không hợp lệ hoặc mật khẩu dưới 6 ký tự.' })
       if (users.has(normalizedEmail)) return json(res, 409, { error: 'Email đã được đăng ký.' })
       users.set(normalizedEmail, passwordHash(String(password)))
-      return json(res, 201, { email: normalizedEmail })
+      return json(res, 201, { email: normalizedEmail, accessToken: createSession(normalizedEmail) })
     } catch { return json(res, 400, { error: 'Dữ liệu đăng ký không hợp lệ.' }) }
   }
   if (req.url === '/api/login' && req.method === 'POST') {
@@ -65,15 +91,26 @@ const http = createHttpServer(async (req, res) => {
       const normalizedEmail = String(email ?? '').trim().toLowerCase()
       const stored = users.get(normalizedEmail)
       if (!stored || !passwordMatches(String(password ?? ''), stored)) return json(res, 401, { error: 'Email hoặc mật khẩu không đúng.' })
-      return json(res, 200, { email: normalizedEmail })
+      return json(res, 200, { email: normalizedEmail, accessToken: createSession(normalizedEmail) })
     } catch { return json(res, 400, { error: 'Dữ liệu đăng nhập không hợp lệ.' }) }
+  }
+  if (req.url === '/api/me' && req.method === 'GET') {
+    const email = authenticatedEmail(req)
+    return email ? json(res, 200, { email }) : json(res, 401, { error: 'Cần đăng nhập.' })
   }
   if (req.url === '/api/pair' && req.method === 'POST') {
     try {
+      const email = authenticatedEmail(req)
+      if (!email) return json(res, 401, { error: 'Cần đăng nhập trước khi ghép nối.' })
       const { code } = await readJson(req)
       if (String(code ?? '').trim().toUpperCase() !== pairingCode.toUpperCase()) return json(res, 401, { error: 'Mã ghép nối không đúng.' })
-      return json(res, 200, { topic: pairingTopic, name: 'Nhà ESP32' })
+      return json(res, 200, { topic: pairingTopic, name: 'Nhà ESP32', email })
     } catch { return json(res, 400, { error: 'Mã ghép nối không hợp lệ.' }) }
+  }
+  if (req.url === '/openapi.json' && req.method === 'GET') return json(res, 200, openApi)
+  if ((req.url === '/docs' || req.url === '/docs/') && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    return res.end(`<!doctype html><html lang="vi"><head><title>HomeHub API Docs</title><link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"></head><body><div id="swagger-ui"></div><script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script><script>window.ui=SwaggerUIBundle({url:'/openapi.json',dom_id:'#swagger-ui',persistAuthorization:true})</script></body></html>`)
   }
   if (req.method !== 'GET') return res.writeHead(405).end()
   if (req.url === '/config.json') {
