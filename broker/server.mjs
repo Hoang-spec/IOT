@@ -108,7 +108,7 @@ const http = createHttpServer(async (req, res) => {
     } catch { return json(res, 400, { error: 'Mã ghép nối không hợp lệ.' }) }
   }
   if (req.url === '/openapi.json' && req.method === 'GET') return json(res, 200, openApi)
-  if ((req.url === '/docs' || req.url === '/docs/') && req.method === 'GET') {
+  if ((req.url === '/docs' || req.url === '/docs/' || req.url === '/swagger' || req.url === '/swagger/') && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     return res.end(`<!doctype html><html lang="vi"><head><title>HomeHub API Docs</title><link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"></head><body><div id="swagger-ui"></div><script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script><script>window.ui=SwaggerUIBundle({url:'/openapi.json',dom_id:'#swagger-ui',persistAuthorization:true})</script></body></html>`)
   }
