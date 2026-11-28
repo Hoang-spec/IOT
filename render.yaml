@@ -3,15 +3,22 @@ services:
     name: nha-thong-minh-mqtt
     runtime: node
     plan: free
-    buildCommand: npm ci
+    buildCommand: npm run render:build
     startCommand: npm start
-    healthCheckPath: /config.json
+    healthCheckPath: /api/health
+    autoDeploy: true
     envVars:
-      - key: NODE_VERSION
-        value: 22
+      - key: NODE_ENV
+        value: production
       - key: HOME_TOPIC
         value: nhathongminh/esp32-ec2d91386fb37524
       - key: MQTT_REMOTE
         value: mqtt://broker.hivemq.com:1883
       - key: PAIRING_CODE
-        generateValue: true
+        value: HOME-8F42K
+      - key: DOOR_PIN
+        value: "1234"
+      - key: DEMO_EMAIL
+        value: demo@homehub.vn
+      - key: DEMO_PASSWORD
+        value: "123456"

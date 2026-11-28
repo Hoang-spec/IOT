@@ -3,6 +3,7 @@
 #include <WiFi.h>
 #include <esp_arduino_version.h>
 #include <math.h>
+#include <stdlib.h>
 
 #define HOME_TOPIC "nhathongminh/esp32-ec2d91386fb37524"
 constexpr char MQTT_HOST[] = "broker.hivemq.com";
@@ -19,14 +20,27 @@ DHTesp dht;
 WiFiClient network;
 PubSubClient mqtt(network);
 enum class Mode { Auto, On, Off };
-Mode lampMode = Mode::Auto, fanMode = Mode::Auto;
+Mode lampMode = Mode::Auto, fanMode = Mode::Auto, armMode = Mode::Auto;
 bool lampAuto = false, fanAuto = false, alarmOn = false, doorOpen = false;
+bool autoCloseDoor = true;
+bool alarmMuted = false;
 bool buttonWasPressed = false;
 bool stateDirty = true;
+int fanTempThreshold = 30;
+int lampLightThreshold = 2400;
+char doorPin[16] = "1234";
 float temperature = NAN, humidity = NAN;
 unsigned long doorOpenedAt = 0, lastDhtRead = 0, lastState = 0, lastConnect = 0;
-unsigned long lastWifiReport = 0;
+unsigned long lastWifiReport = 0, testBuzzerUntil = 0;
 bool wifiWasConnected = false;
+
+void setBuzzer(bool on) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWriteTone(BUZZER_PIN, on ? 2200 : 0);
+#else
+  ledcWriteTone(BUZZER_CHANNEL, on ? 2200 : 0);
+#endif
+}
 
 void setDoor(bool open) {
   if (open) doorOpenedAt = millis();
@@ -54,17 +68,67 @@ const char* modeName(Mode mode) {
   return "AUTO";
 }
 
+void applyConfig(const char* payload) {
+  const char* tempPtr = strstr(payload, "fanTemp=");
+  if (tempPtr) {
+    const int val = atoi(tempPtr + 8);
+    if (val >= 20 && val <= 45) fanTempThreshold = val;
+  }
+  const char* luxPtr = strstr(payload, "lampLux=");
+  if (luxPtr) {
+    const int val = atoi(luxPtr + 8);
+    if (val >= 500 && val <= 3800) lampLightThreshold = val;
+  }
+  const char* closePtr = strstr(payload, "autoClose=");
+  if (closePtr) {
+    autoCloseDoor = atoi(closePtr + 10) != 0;
+  }
+  stateDirty = true;
+}
+
 void onCommand(char* topic, byte* payload, unsigned int length) {
-  if (length == 0 || length > 5 || memchr(payload, 0, length)) return;
-  char value[6] = {};
+  if (length == 0 || length > 96 || memchr(payload, 0, length)) return;
+  char value[97] = {};
   memcpy(value, payload, length);
   if (strcmp(topic, HOME_TOPIC "/cmd/lamp") == 0) {
     stateDirty |= parseMode(value, lampMode);
   } else if (strcmp(topic, HOME_TOPIC "/cmd/fan") == 0) {
     stateDirty |= parseMode(value, fanMode);
+  } else if (strcmp(topic, HOME_TOPIC "/cmd/arm") == 0) {
+    if (parseMode(value, armMode)) {
+      alarmMuted = false;
+      stateDirty = true;
+    }
+  } else if (strcmp(topic, HOME_TOPIC "/cmd/alarm") == 0) {
+    if (strcmp(value, "OFF") == 0) {
+      alarmMuted = true;
+      testBuzzerUntil = 0;
+      stateDirty = true;
+    } else if (strcmp(value, "TEST") == 0) {
+      testBuzzerUntil = millis() + 1500;
+      stateDirty = true;
+    }
   } else if (strcmp(topic, HOME_TOPIC "/cmd/door") == 0) {
-    if (strcmp(value, "OPEN") == 0) setDoor(true);
-    if (strcmp(value, "CLOSE") == 0) setDoor(false);
+    if (strcmp(value, "CLOSE") == 0) {
+      setDoor(false);
+    } else if (strncmp(value, "OPEN:", 5) == 0) {
+      if (strcmp(value + 5, doorPin) == 0) {
+        setDoor(true);
+        Serial.println("Door unlocked");
+      } else {
+        Serial.println("Door unlock denied: wrong PIN");
+      }
+    } else if (strcmp(value, "OPEN") == 0) {
+      Serial.println("Door unlock denied: PIN required (OPEN:<pin>)");
+    }
+  } else if (strcmp(topic, HOME_TOPIC "/cmd/doorPin") == 0) {
+    if (length >= 4 && length <= 12) {
+      memcpy(doorPin, value, length);
+      doorPin[length] = '\0';
+      Serial.println("Door PIN updated");
+    }
+  } else if (strcmp(topic, HOME_TOPIC "/cmd/config") == 0) {
+    applyConfig(value);
   }
 }
 
@@ -137,16 +201,16 @@ void setup() {
 void loop() {
   const unsigned long now = millis();
   const int light = analogRead(LDR_PIN);
-  if (light >= 2400) lampAuto = true;
-  if (light <= 1900) lampAuto = false;
+  if (light >= lampLightThreshold) lampAuto = true;
+  if (light <= lampLightThreshold - 500) lampAuto = false;
 
   if (now - lastDhtRead >= 2200) {
     lastDhtRead = now;
     const TempAndHumidity reading = dht.getTempAndHumidity();
     temperature = reading.temperature;
     humidity = reading.humidity;
-    if (temperature >= 30) fanAuto = true;
-    if (temperature <= 28) fanAuto = false;
+    if (temperature >= fanTempThreshold) fanAuto = true;
+    if (temperature <= fanTempThreshold - 2) fanAuto = false;
   }
 
   const bool lamp = lampMode == Mode::Auto ? lampAuto : lampMode == Mode::On;
@@ -154,32 +218,33 @@ void loop() {
   digitalWrite(LAMP_PIN, lamp);
   digitalWrite(FAN_PIN, fan);
 
-  const bool armed = digitalRead(ARM_PIN) == LOW;
+  const bool switchArmed = digitalRead(ARM_PIN) == LOW;
+  const bool armed = armMode == Mode::Auto ? switchArmed : armMode == Mode::On;
   const bool motion = digitalRead(PIR_PIN) == HIGH;
-  const bool shouldAlarm = armed && motion;
+  if (!motion) alarmMuted = false;
+  const bool testBeep = testBuzzerUntil > now;
+  const bool shouldAlarm = (armed && motion && !alarmMuted) || testBeep;
   if (shouldAlarm != alarmOn) {
     alarmOn = shouldAlarm;
     stateDirty = true;
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-    ledcWriteTone(BUZZER_PIN, alarmOn ? 2200 : 0);
-#else
-    ledcWriteTone(BUZZER_CHANNEL, alarmOn ? 2200 : 0);
-#endif
+    setBuzzer(alarmOn);
   }
+
   const bool pressed = digitalRead(DOOR_BUTTON_PIN) == LOW;
   if (pressed && !buttonWasPressed) setDoor(true);
   buttonWasPressed = pressed;
-  if (doorOpen && millis() - doorOpenedAt >= DOOR_OPEN_MS) setDoor(false);
+  if (autoCloseDoor && doorOpen && millis() - doorOpenedAt >= DOOR_OPEN_MS) setDoor(false);
 
   if (mqtt.connected() && (stateDirty || now - lastState >= 1500)) {
-    char temp[16], hum[16], message[256];
+    char temp[16], hum[16], message[320];
     jsonFloat(temp, sizeof(temp), temperature);
     jsonFloat(hum, sizeof(hum), humidity);
     snprintf(message, sizeof(message),
-      R"json({"temperature":%s,"humidity":%s,"light":%d,"motion":%s,"armed":%s,"alarm":%s,"lamp":%s,"fan":%s,"door":%s,"lampMode":"%s","fanMode":"%s"})json",
+      R"json({"temperature":%s,"humidity":%s,"light":%d,"motion":%s,"armed":%s,"alarm":%s,"lamp":%s,"fan":%s,"door":%s,"lampMode":"%s","fanMode":"%s","armMode":"%s","fanTemp":%d,"lampLux":%d,"autoClose":%s})json",
       temp, hum, light, motion ? "true" : "false", armed ? "true" : "false",
       alarmOn ? "true" : "false", lamp ? "true" : "false", fan ? "true" : "false",
-      doorOpen ? "true" : "false", modeName(lampMode), modeName(fanMode));
+      doorOpen ? "true" : "false", modeName(lampMode), modeName(fanMode), modeName(armMode),
+      fanTempThreshold, lampLightThreshold, autoCloseDoor ? "true" : "false");
     if (mqtt.publish(STATE_TOPIC, message)) {
       lastState = now;
       stateDirty = false;
