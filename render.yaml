@@ -15,7 +15,7 @@ services:
       - key: MQTT_REMOTE
         value: mqtt://broker.hivemq.com:1883
       - key: PAIRING_CODE
-        value: HOME-8F42K
+        value: HOME-2911
       - key: DOOR_PIN
         value: "1234"
       - key: DEMO_EMAIL

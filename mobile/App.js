@@ -439,6 +439,25 @@ export default function App() {
   const [doorPinInput, setDoorPinInput] = useState('')
   const [doorPinErr, setDoorPinErr] = useState('')
   const [doorPinBusy, setDoorPinBusy] = useState(false)
+  const [showChat, setShowChat] = useState(false)
+  const [chatTab, setChatTab] = useState('bot')
+  const [botMessages, setBotMessages] = useState(() => [
+    {
+      id: 'bot-welcome',
+      sender: 'bot',
+      text: 'Xin chào! Mình là Trợ lý HomeHub. Bạn có thể hỏi nhiệt độ, trạng thái nhà, hoặc nhắn "bật đèn", "tắt quạt", "mở cửa 1234".',
+      at: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+    },
+  ])
+  const [familyChat, setFamilyChat] = useState([])
+  const [chatLoading, setChatLoading] = useState(false)
+  const [chatBusy, setChatBusy] = useState(false)
+  const [unreadChat, setUnreadChat] = useState(0)
+  const showChatRef = useRef(false)
+  useEffect(() => {
+    showChatRef.current = showChat
+    if (showChat) setUnreadChat(0)
+  }, [showChat])
   const [rules, setRules] = useState({
     autoCool: true,
     intrusionAlert: true,
@@ -494,6 +513,7 @@ export default function App() {
       setConnected(true)
       setConnecting(false)
       client.subscribe(`${targetTopic}/state`)
+      client.subscribe(`${targetTopic}/chat`)
       addLog(t('Đã kết nối với ngôi nhà', 'Connected to smart home broker'), 'ok')
     })
     client.on('close', () => {
@@ -506,6 +526,16 @@ export default function App() {
       addLog(`${t('Mất kết nối', 'Disconnected')}: ${error.message || t('không xác định', 'unknown')}`, 'warn')
     })
     client.on('message', (incoming, payload) => {
+      if (incoming === `${targetTopic}/chat`) {
+        try {
+          const msg = JSON.parse(payload.toString())
+          setFamilyChat((items) => (items.some((x) => x.id === msg.id) ? items : [...items, msg].slice(-80)))
+          if (!showChatRef.current && msg.senderEmail !== user) {
+            setUnreadChat((c) => c + 1)
+          }
+        } catch {}
+        return
+      }
       if (incoming !== `${targetTopic}/state`) return
       try {
         const next = JSON.parse(payload.toString())
@@ -683,6 +713,53 @@ export default function App() {
     return res
   }
 
+  const loadChat = async (token = authToken) => {
+    setChatLoading(true)
+    try {
+      const res = await apiGet('/api/chat', token)
+      if (Array.isArray(res.messages)) setFamilyChat(res.messages)
+    } catch {
+    } finally {
+      setChatLoading(false)
+    }
+  }
+
+  const sendChatMessage = async (text, mode = chatTab) => {
+    const clean = String(text ?? '').trim()
+    if (!clean) return
+    const nowAt = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })
+    if (mode === 'bot') {
+      const userMsg = { id: `u-${Date.now()}`, sender: 'user', text: clean, at: nowAt }
+      setBotMessages((items) => [...items, userMsg].slice(-60))
+    }
+    setChatBusy(true)
+    try {
+      const res = await apiPost('/api/chat', { text: clean, mode, lang }, authToken)
+      if (mode === 'family') {
+        if (Array.isArray(res.messages)) setFamilyChat(res.messages)
+      } else if (res.reply) {
+        const botMsg = {
+          id: `b-${Date.now()}`,
+          sender: 'bot',
+          text: res.reply.text,
+          at: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+        }
+        setBotMessages((items) => [...items, botMsg].slice(-60))
+        if (res.reply.executedCommand) {
+          addLog(`${t('Trợ lý', 'Assistant')}: ${res.reply.executedCommand.device} → ${res.reply.executedCommand.value}`, 'cmd')
+        }
+      }
+    } catch (e) {
+      if (mode === 'bot') {
+        setBotMessages((items) => [...items, { id: `e-${Date.now()}`, sender: 'bot', text: e.message, at: nowAt }].slice(-60))
+      } else {
+        notify(t('Chat gia đình', 'Family Chat'), e.message)
+      }
+    } finally {
+      setChatBusy(false)
+    }
+  }
+
   const pairHome = async (code) => {
     setAuthBusy(true)
     setAuthError('')
@@ -691,7 +768,7 @@ export default function App() {
       setPaired(data)
       setTopic(data.topic)
       connect(data.topic)
-      Promise.allSettled([loadHistory(authToken), refreshFamily()])
+      Promise.allSettled([loadHistory(authToken), refreshFamily(), loadChat(authToken)])
     } catch (error) {
       setAuthError(error.message)
     } finally {
@@ -763,6 +840,9 @@ export default function App() {
     setState(null)
     setLastUpdatedAt('')
     setHistory([])
+    setFamilyChat([])
+    setShowChat(false)
+    setUnreadChat(0)
     setPaired(null)
     setProfile(null)
     setFamily(null)
@@ -1588,6 +1668,50 @@ export default function App() {
           </>
         )}
 
+        {!showSettings && !showDoorModal && !showChat && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t('Mở hộp thoại chat gia đình và trợ lý', 'Open assistant and family chat')}
+            onPress={() => {
+              setShowChat(true)
+              if (!familyChat.length) loadChat()
+            }}
+            style={({ pressed, hovered }) => [
+              chatStyles.fab,
+              { backgroundColor: th.primary },
+              cardElevation(th),
+              hovered && { backgroundColor: '#0284C7' },
+              webCursor,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Ionicons name="chatbubble-ellipses" size={23} color="#FFFFFF" />
+            {unreadChat > 0 && (
+              <View style={chatStyles.fabBadge}>
+                <Text style={chatStyles.fabBadgeText}>{unreadChat > 9 ? '9+' : unreadChat}</Text>
+              </View>
+            )}
+          </Pressable>
+        )}
+
+        {showChat && (
+          <ChatModal
+            theme={th}
+            t={t}
+            sz={sz}
+            lang={lang}
+            user={user}
+            chatTab={chatTab}
+            botMessages={botMessages}
+            familyChat={familyChat}
+            loading={chatLoading}
+            busy={chatBusy}
+            onChangeTab={setChatTab}
+            onSend={sendChatMessage}
+            onClose={() => setShowChat(false)}
+          />
+        )}
+
         {showDoorModal && (
           <DoorPinModal
             theme={th}
@@ -1810,7 +1934,7 @@ function SettingsView({
               <View style={[settingsStyles.codeRow, { backgroundColor: th.pillBg, borderColor: th.border }]}>
                 <View style={{ flex: 1 }}>
                   <Text style={[settingsStyles.codeLabel, { color: th.pillText }]}>{t('MÃ GHÉP NỐI GIA ĐÌNH', 'FAMILY PAIRING CODE')}</Text>
-                  <Text style={[settingsStyles.codeVal, TABULAR_NUMS, { color: th.text, fontSize: sz(17) }]}>{family?.pairingCode || 'HOME-8F42K'}</Text>
+                  <Text style={[settingsStyles.codeVal, TABULAR_NUMS, { color: th.text, fontSize: sz(17) }]}>{family?.pairingCode || 'HOME-2911'}</Text>
                 </View>
                 <Pressable
                   accessibilityRole="button"
@@ -2794,7 +2918,7 @@ function PairGate({ busy, error, lang, onSubmit, onLogout }) {
               onBlur={() => setFocused(false)}
               accessibilityLabel={t('Mã ghép nối', 'Pairing Code')}
               style={[authStyles.inputField, authStyles.codeInput, TABULAR_NUMS]}
-              placeholder="HOME-8F42K"
+              placeholder="HOME-2911"
               placeholderTextColor="#64748B"
               autoCapitalize="characters"
               onSubmitEditing={() => onSubmit(code)}
@@ -2804,14 +2928,14 @@ function PairGate({ busy, error, lang, onSubmit, onLogout }) {
           <Pressable
             accessibilityRole="button"
             style={({ pressed, hovered }) => [authStyles.demoChip, hovered && { backgroundColor: '#DCF0FD' }, webCursor, pressed && styles.pressed]}
-            onPress={() => setCode('HOME-8F42K')}
+            onPress={() => setCode('HOME-2911')}
           >
             <View style={authStyles.demoChipIcon}>
               <Ionicons name="sparkles" size={16} color="#0369A1" />
             </View>
             <View style={{ flex: 1 }}>
               <Text style={authStyles.demoChipTitle}>{t('Bấm để dùng mã mẫu', 'Use Sample Code')}</Text>
-              <Text style={authStyles.demoChipSub}>HOME-8F42K</Text>
+              <Text style={authStyles.demoChipSub}>HOME-2911</Text>
             </View>
             <Ionicons name="chevron-forward" size={17} color="#0369A1" />
           </Pressable>
@@ -3353,4 +3477,308 @@ const doorModalStyles = StyleSheet.create({
   cancelText: { fontWeight: '800' },
   unlockBtn: { flex: 1, minHeight: 48, borderRadius: 13, paddingVertical: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
   unlockText: { color: '#FFFFFF', fontWeight: '800' },
+})
+
+function ChatModal({
+  theme: th,
+  t,
+  sz,
+  lang,
+  user,
+  chatTab,
+  botMessages,
+  familyChat,
+  loading,
+  busy,
+  onChangeTab,
+  onSend,
+  onClose,
+}) {
+  const [draft, setDraft] = useState('')
+  const [focused, setFocused] = useState(false)
+  const listRef = useRef(null)
+  const reduceMotion = useReduceMotion()
+  const anim = useRef(new Animated.Value(reduceMotion ? 1 : 0)).current
+
+  useEffect(() => {
+    if (reduceMotion) {
+      anim.setValue(1)
+      return
+    }
+    Animated.spring(anim, {
+      toValue: 1,
+      friction: 8,
+      tension: 92,
+      useNativeDriver: USE_NATIVE_DRIVER,
+    }).start()
+  }, [anim, reduceMotion])
+
+  const messages = chatTab === 'bot' ? botMessages : familyChat
+
+  useEffect(() => {
+    const id = setTimeout(() => listRef.current?.scrollToEnd?.({ animated: !reduceMotion }), 60)
+    return () => clearTimeout(id)
+  }, [messages.length, chatTab, reduceMotion])
+
+  const submit = () => {
+    if (!draft.trim() || busy) return
+    const text = draft
+    setDraft('')
+    onSend(text, chatTab)
+  }
+
+  const quickPrompts =
+    lang === 'en'
+      ? ['Indoor temperature', 'Home status', 'Turn on light', 'Turn off fan', 'Open door 1234']
+      : ['Nhiệt độ bao nhiêu?', 'Trạng thái nhà', 'Bật đèn', 'Tắt quạt', 'Mở cửa 1234']
+
+  return (
+    <Animated.View style={[chatStyles.overlay, { opacity: anim }]}>
+      <Animated.View
+        style={[
+          chatStyles.sheet,
+          { backgroundColor: th.card, borderColor: th.border },
+          cardElevation(th),
+          !reduceMotion && {
+            transform: [
+              {
+                translateY: anim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [28, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
+        <View style={[chatStyles.header, { borderBottomColor: th.borderSoft }]}>
+          <View style={[chatStyles.headerIcon, { backgroundColor: th.pillBg }]}>
+            <Ionicons name={chatTab === 'bot' ? 'sparkles' : 'people'} size={20} color={th.primaryText} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={[chatStyles.title, { color: th.text, fontSize: sz(16) }]}>
+              {t('Chatbox HomeHub', 'HomeHub Chatbox')}
+            </Text>
+            <Text style={[chatStyles.sub, { color: th.muted, fontSize: sz(12) }]}>
+              {chatTab === 'bot'
+                ? t('Hỏi cảm biến & điều khiển thiết bị', 'Ask sensors & control devices')
+                : t('Nhắn tin realtime với thành viên nhà', 'Realtime family chat')}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t('Đóng chatbox', 'Close chatbox')}
+            hitSlop={HIT_SLOP_8}
+            onPress={onClose}
+            style={({ pressed }) => [chatStyles.closeBtn, { backgroundColor: th.track }, webCursor, pressed && styles.pressed]}
+          >
+            <Ionicons name="close" size={19} color={th.text} />
+          </Pressable>
+        </View>
+
+        <View style={[chatStyles.tabs, { backgroundColor: th.track }]}>
+          <Pressable
+            accessibilityRole="tab"
+            accessibilityState={{ selected: chatTab === 'bot' }}
+            onPress={() => onChangeTab('bot')}
+            style={({ pressed }) => [chatStyles.tabBtn, chatTab === 'bot' && [{ backgroundColor: th.card }, cardElevation(th)], webCursor, pressed && styles.pressed]}
+          >
+            <Ionicons name="sparkles-outline" size={15} color={chatTab === 'bot' ? th.primaryText : th.muted} />
+            <Text style={[chatStyles.tabText, { color: th.muted, fontSize: sz(13) }, chatTab === 'bot' && { color: th.text, fontWeight: '800' }]}>
+              {t('Trợ lý nhà', 'Assistant')}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="tab"
+            accessibilityState={{ selected: chatTab === 'family' }}
+            onPress={() => onChangeTab('family')}
+            style={({ pressed }) => [chatStyles.tabBtn, chatTab === 'family' && [{ backgroundColor: th.card }, cardElevation(th)], webCursor, pressed && styles.pressed]}
+          >
+            <Ionicons name="people-outline" size={15} color={chatTab === 'family' ? th.primaryText : th.muted} />
+            <Text style={[chatStyles.tabText, { color: th.muted, fontSize: sz(13) }, chatTab === 'family' && { color: th.text, fontWeight: '800' }]}>
+              {t('Gia đình', 'Family')}
+            </Text>
+          </Pressable>
+        </View>
+
+        <ScrollView ref={listRef} style={chatStyles.list} contentContainerStyle={chatStyles.listContent} showsVerticalScrollIndicator={false}>
+          {chatTab === 'family' && loading && !messages.length ? (
+            <View style={{ gap: 10, paddingVertical: 8 }}>
+              <SkeletonBox width="72%" height={46} borderRadius={14} color={th.track} />
+              <SkeletonBox width="60%" height={42} borderRadius={14} color={th.track} style={{ alignSelf: 'flex-end' }} />
+            </View>
+          ) : messages.length ? (
+            messages.map((m) => {
+              const isSelf = chatTab === 'bot' ? m.sender === 'user' : m.senderEmail === user
+              return (
+                <View key={m.id} style={[chatStyles.msgWrap, isSelf ? chatStyles.msgSelfWrap : chatStyles.msgOtherWrap]}>
+                  {!isSelf && (
+                    <Text style={[chatStyles.senderLine, { color: th.muted, fontSize: sz(11.5) }]}>
+                      {chatTab === 'bot' ? t('Trợ lý HomeHub', 'HomeHub Assistant') : `${m.senderName} · ${m.role}`}
+                    </Text>
+                  )}
+                  <View
+                    style={[
+                      chatStyles.bubble,
+                      isSelf
+                        ? { backgroundColor: th.primary }
+                        : { backgroundColor: th.cardAlt, borderColor: th.border, borderWidth: 1 },
+                    ]}
+                  >
+                    <Text style={[chatStyles.bubbleText, { fontSize: sz(13.5), color: isSelf ? '#FFFFFF' : th.text }]}>{m.text}</Text>
+                    <Text style={[chatStyles.timeText, TABULAR_NUMS, { color: isSelf ? '#E0F2FE' : th.muted }]}>{m.at}</Text>
+                  </View>
+                </View>
+              )
+            })
+          ) : (
+            <Text style={[styles.empty, { color: th.muted, fontSize: sz(13) }]}>
+              {t('Chưa có tin nhắn gia đình nào. Hãy gửi lời chào nhé!', 'No family messages yet. Say hello!')}
+            </Text>
+          )}
+        </ScrollView>
+
+        {chatTab === 'bot' && (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={chatStyles.promptBar} contentContainerStyle={chatStyles.promptContent}>
+            {quickPrompts.map((p) => (
+              <Pressable
+                key={p}
+                accessibilityRole="button"
+                onPress={() => !busy && onSend(p, 'bot')}
+                style={({ pressed, hovered }) => [
+                  chatStyles.promptChip,
+                  { backgroundColor: th.pillBg, borderColor: th.border },
+                  hovered && { opacity: 0.85 },
+                  webCursor,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={[chatStyles.promptText, { color: th.pillText, fontSize: sz(12) }]}>{p}</Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        )}
+
+        <View style={[chatStyles.inputBar, { borderTopColor: th.borderSoft }]}>
+          <View style={[chatStyles.inputWrap, { backgroundColor: th.cardAlt, borderColor: focused ? th.focusRing : th.border }]}>
+            <TextInput
+              value={draft}
+              onChangeText={setDraft}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+              placeholder={
+                chatTab === 'bot'
+                  ? t('Hỏi nhiệt độ hoặc ra lệnh (vd: bật đèn)…', 'Ask temp or command (e.g. light on)…')
+                  : t('Nhắn cho mọi người trong nhà…', 'Message your family…')
+              }
+              placeholderTextColor={th.muted}
+              style={[chatStyles.input, { color: th.text, fontSize: sz(14) }]}
+              onSubmitEditing={submit}
+            />
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t('Gửi tin nhắn', 'Send message')}
+            disabled={busy || !draft.trim()}
+            onPress={submit}
+            style={({ pressed }) => [
+              chatStyles.sendBtn,
+              { backgroundColor: draft.trim() ? th.primary : th.toggleOff },
+              webCursor,
+              pressed && styles.pressed,
+            ]}
+          >
+            {busy ? <ActivityIndicator size="small" color="#FFFFFF" /> : <Ionicons name="send" size={18} color="#FFFFFF" />}
+          </Pressable>
+        </View>
+      </Animated.View>
+    </Animated.View>
+  )
+}
+
+const chatStyles = StyleSheet.create({
+  fab: {
+    position: 'absolute',
+    right: 16,
+    bottom: 84,
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 35,
+  },
+  fabBadge: {
+    position: 'absolute',
+    top: -2,
+    right: -2,
+    minWidth: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: '#DC2626',
+    borderWidth: 2,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+  },
+  fabBadgeText: { color: '#FFFFFF', fontSize: 10.5, fontWeight: '800' },
+  overlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(10, 24, 38, 0.54)',
+    justifyContent: 'flex-end',
+    padding: 12,
+    zIndex: 45,
+  },
+  sheet: {
+    width: '100%',
+    height: '82%',
+    maxHeight: 620,
+    borderRadius: 24,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+  },
+  headerIcon: { width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
+  title: { fontWeight: '800' },
+  sub: { marginTop: 1 },
+  closeBtn: { width: 40, height: 40, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
+  tabs: { flexDirection: 'row', gap: 6, marginHorizontal: 14, marginTop: 10, padding: 4, borderRadius: 13 },
+  tabBtn: { flex: 1, minHeight: 38, borderRadius: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
+  tabText: { fontWeight: '700' },
+  list: { flex: 1 },
+  listContent: { paddingHorizontal: 14, paddingVertical: 12, gap: 10 },
+  msgWrap: { maxWidth: '84%' },
+  msgSelfWrap: { alignSelf: 'flex-end', alignItems: 'flex-end' },
+  msgOtherWrap: { alignSelf: 'flex-start', alignItems: 'flex-start' },
+  senderLine: { fontWeight: '700', marginBottom: 3, marginLeft: 4 },
+  bubble: { borderRadius: 16, paddingHorizontal: 13, paddingVertical: 9 },
+  bubbleText: { lineHeight: 20, fontWeight: '600' },
+  timeText: { fontSize: 10.5, marginTop: 4, alignSelf: 'flex-end', fontWeight: '600' },
+  promptBar: { maxHeight: 44, flexGrow: 0 },
+  promptContent: { paddingHorizontal: 14, gap: 7, alignItems: 'center', paddingVertical: 4 },
+  promptChip: { paddingHorizontal: 11, paddingVertical: 7, borderRadius: 99, borderWidth: 1 },
+  promptText: { fontWeight: '700' },
+  inputBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+  },
+  inputWrap: { flex: 1, minHeight: 44, borderRadius: 13, borderWidth: 1.5, paddingHorizontal: 12, justifyContent: 'center' },
+  input: { paddingVertical: 9, fontWeight: '600' },
+  sendBtn: { width: 44, height: 44, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
 })

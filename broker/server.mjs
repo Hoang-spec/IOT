@@ -27,7 +27,7 @@ const mimeTypes = {
   '.ico': 'image/x-icon',
   '.map': 'application/json; charset=utf-8',
 }
-function serveStaticWeb(res, pathname) {
+function serveStaticWeb(res, pathname, method = 'GET') {
   if (!existsSync(join(webDistDir, 'index.html'))) return false
   const rel = decodeURIComponent(pathname).replace(/^\/+/, '')
   let target = resolve(webDistDir, rel || 'index.html')
@@ -43,6 +43,10 @@ function serveStaticWeb(res, pathname) {
     'Content-Type': mimeTypes[ext] || 'application/octet-stream',
     'Cache-Control': isAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
   })
+  if (method === 'HEAD') {
+    res.end()
+    return true
+  }
   createReadStream(target).pipe(res)
   return true
 }
@@ -60,6 +64,167 @@ const users = new Map()
 const sessions = new Map()
 const userHomes = new Map()
 const events = []
+const chatMessages = [
+  {
+    id: 'welcome-1',
+    channel: 'family',
+    senderEmail: 'system@homehub.vn',
+    senderName: 'HomeHub',
+    role: 'Hệ thống',
+    text: 'Chào mừng cả gia đình! Nhắn tin tại đây để trao đổi với người thân hoặc chuyển sang tab Trợ lý để hỏi nhiệt độ & điều khiển thiết bị.',
+    at: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+  },
+]
+function handleAssistantChat(email, rawText, lang = 'vi') {
+  const q = rawText
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .trim()
+  const en = lang === 'en'
+  const lastHist = sensorHistory[sensorHistory.length - 1]
+  const live = latestState
+  const tempVal = typeof live?.temperature === 'number' ? live.temperature : lastHist?.temperature
+  const humVal = typeof live?.humidity === 'number' ? live.humidity : lastHist?.humidity
+  const lightVal = typeof live?.light === 'number' ? live.light : lastHist?.light
+
+  const execCmd = (device, value, viMsg, enMsg) => {
+    if (!isOwner(email) && ['arm', 'alarm', 'config'].includes(device)) {
+      return {
+        text: en
+          ? 'Only the Home Owner can change security arm or alarm settings.'
+          : 'Chỉ tài khoản Chủ nhà mới có quyền bật/tắt bảo vệ hoặc còi báo động.',
+      }
+    }
+    if (!localBridge?.connected) {
+      return { text: en ? 'MQTT bridge is disconnected right now.' : 'Cầu nối MQTT nội bộ chưa kết nối.' }
+    }
+    localBridge.publish(`${topic}/cmd/${device}`, String(value))
+    addEvent(`${email} (Chat): ${device}:${value}`)
+    return {
+      text: (en ? enMsg : viMsg) + (!live ? (en ? ' (Note: ESP32 is currently offline.)' : ' (Lưu ý: ESP32 hiện chưa gửi trạng thái trực tuyến.)') : ''),
+      executedCommand: { device, value },
+    }
+  }
+
+  // 1. Door unlock / close
+  if (/(mo cua|open door|unlock)/.test(q)) {
+    const pinMatch = rawText.match(/\b(\S{4,12})\b(?=[^]*$)/)
+    const tokens = rawText.trim().split(/\s+/)
+    const candidate = tokens.length >= 2 ? tokens[tokens.length - 1] : ''
+    if (!candidate || /^(cua|door|mo|open)$/i.test(candidate)) {
+      return {
+        text: en
+          ? 'Door unlock requires your PIN. Try typing: "open door 1234" or tap the Main Door tile.'
+          : 'Mở cửa cần mật khẩu PIN. Hãy nhắn kèm mã (ví dụ: "mở cửa 1234") hoặc bấm vào ô Cửa chính.',
+      }
+    }
+    if (candidate !== doorPin) {
+      addEvent(`${email} (Chat) nhập sai PIN mở cửa`)
+      return { text: en ? 'Incorrect Door PIN. Door remains locked.' : 'Mật khẩu mở cửa không đúng, cửa vẫn đang khóa.' }
+    }
+    if (!localBridge?.connected) return { text: en ? 'MQTT bridge offline.' : 'Bridge MQTT chưa kết nối.' }
+    localBridge.publish(`${topic}/cmd/door`, `OPEN:${doorPin}`)
+    addEvent(`${email} mở cửa qua Trợ lý`)
+    return {
+      text: en ? 'PIN verified! Unlocking main door now.' : 'Đã xác nhận đúng mã PIN! Đang gửi lệnh mở cửa chính.',
+      executedCommand: { device: 'door', value: 'OPEN' },
+    }
+  }
+  if (/(dong cua|close door|lock door)/.test(q)) {
+    return execCmd('door', 'CLOSE', 'Đã gửi lệnh đóng cửa chính.', 'Sent command to close the main door.')
+  }
+
+  // 2. Scenes
+  if (/(che do ngu|di ngu|sleep mode|bedtime)/.test(q)) {
+    execCmd('lamp', 'AUTO', '', '')
+    execCmd('fan', 'OFF', '', '')
+    return execCmd('arm', 'ON', 'Đã bật chế độ Đi ngủ: đèn tự động, tắt quạt và bật bảo vệ.', 'Sleep mode enabled: auto lamp, fan off, security armed.')
+  }
+  if (/(ra ngoai|away mode)/.test(q)) {
+    execCmd('lamp', 'OFF', '', '')
+    execCmd('fan', 'OFF', '', '')
+    execCmd('door', 'CLOSE', '', '')
+    return execCmd('arm', 'ON', 'Đã bật chế độ Ra ngoài: tắt đèn, tắt quạt, đóng cửa và bật bảo vệ.', 'Away mode enabled: all off, door closed, armed.')
+  }
+  if (/(o nha|at home|ve nha)/.test(q)) {
+    execCmd('lamp', 'AUTO', '', '')
+    execCmd('fan', 'AUTO', '', '')
+    return execCmd('arm', 'OFF', 'Đã bật chế độ Ở nhà: đèn và quạt tự động, tắt bảo vệ.', 'At Home mode enabled: auto light & fan, disarmed.')
+  }
+
+  // 3. Individual device controls
+  if (/(bat den|mo den|turn on light|light on|lamp on)/.test(q)) {
+    return execCmd('lamp', 'ON', 'Đã bật đèn chính.', 'Turned on the main light.')
+  }
+  if (/(tat den|turn off light|light off|lamp off)/.test(q)) {
+    return execCmd('lamp', 'OFF', 'Đã tắt đèn chính.', 'Turned off the main light.')
+  }
+  if (/(den tu dong|lamp auto|light auto)/.test(q)) {
+    return execCmd('lamp', 'AUTO', 'Đã chuyển đèn sang chế độ Tự động.', 'Switched light to Auto mode.')
+  }
+  if (/(bat quat|mo quat|turn on fan|fan on)/.test(q)) {
+    return execCmd('fan', 'ON', 'Đã bật quạt gió.', 'Turned on the smart fan.')
+  }
+  if (/(tat quat|turn off fan|fan off)/.test(q)) {
+    return execCmd('fan', 'OFF', 'Đã tắt quạt gió.', 'Turned off the smart fan.')
+  }
+  if (/(quat tu dong|fan auto)/.test(q)) {
+    return execCmd('fan', 'AUTO', 'Đã chuyển quạt sang chế độ Tự động.', 'Switched fan to Auto mode.')
+  }
+  if (/(bat bao ve|arm home|arm security)/.test(q)) {
+    return execCmd('arm', 'ON', 'Đã bật chế độ bảo vệ ngôi nhà.', 'Security system armed.')
+  }
+  if (/(tat bao ve|disarm)/.test(q)) {
+    return execCmd('arm', 'OFF', 'Đã tắt chế độ bảo vệ.', 'Security system disarmed.')
+  }
+  if (/(tat coi|mute|stop alarm)/.test(q)) {
+    return execCmd('alarm', 'OFF', 'Đã tắt còi báo động.', 'Alarm muted.')
+  }
+
+  // 4. Sensor & status queries
+  if (/(nhiet do|nong|lanh|temp)/.test(q)) {
+    if (typeof tempVal !== 'number') return { text: en ? 'No temperature reading yet.' : 'Chưa có dữ liệu nhiệt độ từ ESP32.' }
+    const suffix = live ? (en ? ' (live)' : ' (trực tiếp)') : en ? ` (last recorded at ${lastHist?.at})` : ` (mẫu lưu lúc ${lastHist?.at})`
+    return { text: en ? `Current indoor temperature is ${tempVal.toFixed(1)}°C${suffix}.` : `Nhiệt độ hiện tại trong nhà là ${tempVal.toFixed(1)}°C${suffix}.` }
+  }
+  if (/(do am|humid)/.test(q)) {
+    if (typeof humVal !== 'number') return { text: en ? 'No humidity reading yet.' : 'Chưa có dữ liệu độ ẩm từ ESP32.' }
+    const suffix = live ? '' : en ? ` (recorded ${lastHist?.at})` : ` (mẫu lúc ${lastHist?.at})`
+    return { text: en ? `Indoor humidity is ${humVal}%${suffix}.` : `Độ ẩm trong nhà hiện là ${humVal}%${suffix}.` }
+  }
+  if (/(anh sang|do sang|troi toi|light|lux)/.test(q)) {
+    if (typeof lightVal !== 'number') return { text: en ? 'No light sensor reading yet.' : 'Chưa có dữ liệu cảm biến ánh sáng.' }
+    return { text: en ? `Current light sensor value is ${lightVal}.` : `Cảm biến ánh sáng hiện đo được mức ${lightVal}.` }
+  }
+  if (/(trang thai|tinh hinh|bao cao|status|summary|nha the nao)/.test(q)) {
+    if (!live) {
+      return {
+        text:
+          typeof tempVal === 'number'
+            ? en
+              ? `ESP32 is currently offline. Last recorded sensor sample (${lastHist?.at}): ${tempVal.toFixed(1)}°C, humidity ${humVal ?? '—'}%.`
+              : `ESP32 hiện đang chờ kết nối. Dữ liệu gần nhất (${lastHist?.at}): ${tempVal.toFixed(1)}°C, độ ẩm ${humVal ?? '—'}%.`
+            : en
+              ? 'Waiting for telemetry from ESP32.'
+              : 'Đang chờ số liệu đầu tiên từ ESP32.',
+      }
+    }
+    return {
+      text: en
+        ? `Home status (live): ${live.temperature}°C, humidity ${live.humidity}%, Light ${live.lamp ? 'ON' : 'OFF'}, Fan ${live.fan ? 'ON' : 'OFF'}, Door ${live.door ? 'OPEN' : 'CLOSED'}, Security ${live.armed ? 'ARMED' : 'OFF'}.`
+        : `Trạng thái nhà (trực tiếp): ${live.temperature}°C, độ ẩm ${live.humidity}%, Đèn ${live.lamp ? 'BẬT' : 'TẮT'}, Quạt ${live.fan ? 'BẬT' : 'TẮT'}, Cửa ${live.door ? 'MỞ' : 'ĐÓNG'}, Bảo vệ ${live.armed ? 'BẬT' : 'TẮT'}.`,
+    }
+  }
+
+  // 5. Default Help
+  return {
+    text: en
+      ? 'I can check sensors & control devices! Try: "indoor temperature", "home status", "turn on light", "turn off fan", "open door 1234", or "sleep mode".'
+      : 'Mình có thể xem cảm biến & điều khiển thiết bị giúp bạn! Thử nhắn: "nhiệt độ", "trạng thái nhà", "bật đèn", "tắt quạt", "mở cửa 1234", hoặc "đi ngủ".',
+  }
+}
 let sensorHistory = []
 try {
   const saved = JSON.parse(readFileSync(historyFile, 'utf8'))
@@ -71,7 +236,7 @@ let latestState = null
 let localBridge = null
 let remoteBridge = null
 let remoteConnected = false
-let pairingCode = process.env.PAIRING_CODE ?? 'HOME-8F42K'
+let pairingCode = process.env.PAIRING_CODE ?? 'HOME-2911'
 let doorPin = process.env.DOOR_PIN ?? '1234'
 let sharedHomeName = 'Nhà ESP32'
 const pairingTopic = topic
@@ -205,7 +370,7 @@ const openApi = {
     '/api/family/remove': { post: { summary: 'Xóa thành viên khỏi gia đình (Chủ nhà)', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Đã xóa thành viên' }, 403: { description: 'Không có quyền' } } } },
     '/api/family/code': { post: { summary: 'Tạo mã ghép nối mới (Chủ nhà)', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Mã ghép nối mới' }, 403: { description: 'Không có quyền' } } } },
     '/api/logout': { post: { summary: 'Đăng xuất', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Đã đăng xuất' } } } },
-    '/api/pair': { post: { summary: 'Ghép nối với nhà ESP32/Wokwi', security: [{ bearerAuth: [] }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['code'], properties: { code: { type: 'string', example: 'HOME-8F42K' } } } } } }, responses: { 200: { description: 'Ghép nối thành công', content: { 'application/json': { schema: { '$ref': '#/components/schemas/PairResponse' } } } }, 401: { description: 'Mã hoặc token không đúng' } } } },
+    '/api/pair': { post: { summary: 'Ghép nối với nhà ESP32/Wokwi', security: [{ bearerAuth: [] }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['code'], properties: { code: { type: 'string', example: 'HOME-2911' } } } } } }, responses: { 200: { description: 'Ghép nối thành công', content: { 'application/json': { schema: { '$ref': '#/components/schemas/PairResponse' } } } }, 401: { description: 'Mã hoặc token không đúng' } } } },
     '/api/pair/status': { get: { summary: 'Trạng thái ghép nối', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Thông tin ghép nối' } } } },
     '/api/home': { get: { summary: 'Thông tin ngôi nhà', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Thông tin ngôi nhà' } } } },
     '/api/devices': { get: { summary: 'Danh sách thiết bị', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Danh sách thiết bị' } } } },
@@ -214,6 +379,7 @@ const openApi = {
     '/api/door/unlock': { post: { summary: 'Mở cửa bằng mật khẩu PIN', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Đã mở cửa' }, 401: { description: 'Sai mật khẩu mở cửa' } } } },
     '/api/door/pin': { post: { summary: 'Đổi mật khẩu mở cửa (Chủ nhà)', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Đã đổi mật khẩu cửa' }, 401: { description: 'Sai mật khẩu cửa hiện tại' }, 403: { description: 'Chỉ Chủ nhà' } } } },
     '/api/events': { get: { summary: 'Nhật ký hoạt động', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Danh sách sự kiện' } } } },
+    '/api/chat': { get: { summary: 'Lịch sử chat gia đình', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Danh sách tin nhắn gia đình' } } }, post: { summary: 'Gửi tin nhắn gia đình hoặc hỏi Trợ lý HomeHub', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Phản hồi từ Trợ lý hoặc tin nhắn gia đình' } } } },
     '/api/command': { post: { summary: 'Gửi lệnh đến ESP32', security: [{ bearerAuth: [] }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['device', 'value'], properties: { device: { type: 'string', enum: ['lamp', 'fan', 'door', 'arm', 'alarm', 'config'] }, value: { type: 'string', example: 'ON' } } } } } }, responses: { 202: { description: 'Đã đưa lệnh vào broker' }, 400: { description: 'Lệnh không hợp lệ' }, 503: { description: 'Bridge chưa kết nối' } } } },
     '/api/health': { get: { summary: 'Health check', responses: { 200: { description: 'Dịch vụ hoạt động' } } } },
   },
@@ -442,6 +608,38 @@ const http = createHttpServer(async (req, res) => {
       return json(res, 200, { ok: true, message: 'Đã cập nhật mật khẩu mở cửa.' })
     } catch { return json(res, 400, { error: 'Dữ liệu đổi mật khẩu cửa không hợp lệ.' }) }
   }
+  if (req.url === '/api/chat' && req.method === 'GET') {
+    if (!pairedEmail(req)) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
+    return json(res, 200, { messages: chatMessages })
+  }
+  if (req.url === '/api/chat' && req.method === 'POST') {
+    const email = pairedEmail(req)
+    if (!email) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
+    try {
+      const { text, mode = 'bot', lang = 'vi' } = await readJson(req)
+      const clean = String(text ?? '').trim().slice(0, 300)
+      if (!clean) return json(res, 400, { error: 'Tin nhắn không được để trống.' })
+      if (mode === 'family') {
+        const stored = users.get(email)
+        const msg = {
+          id: `${Date.now()}-${randomBytes(3).toString('hex')}`,
+          channel: 'family',
+          senderEmail: email,
+          senderName: stored?.name || email.split('@')[0],
+          role: stored?.role || 'Thành viên',
+          text: clean,
+          at: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+        }
+        chatMessages.push(msg)
+        if (chatMessages.length > 80) chatMessages.splice(0, chatMessages.length - 80)
+        if (localBridge?.connected) localBridge.publish(`${topic}/chat`, JSON.stringify(msg))
+        addEvent(`${msg.senderName} nhắn tin gia đình`)
+        return json(res, 201, { ok: true, message: msg, messages: chatMessages })
+      }
+      const reply = handleAssistantChat(email, clean, lang)
+      return json(res, 200, { ok: true, reply })
+    } catch { return json(res, 400, { error: 'Dữ liệu tin nhắn không hợp lệ.' }) }
+  }
   if (req.url === '/api/command' && req.method === 'POST') {
     const email = pairedEmail(req)
     if (!email) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
@@ -473,16 +671,16 @@ const http = createHttpServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     return res.end(`<!doctype html><html lang="vi"><head><title>HomeHub API Docs</title><link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"></head><body><div id="swagger-ui"></div><script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script><script>window.ui=SwaggerUIBundle({url:'/openapi.json',dom_id:'#swagger-ui',persistAuthorization:true})</script></body></html>`)
   }
-  if (req.method !== 'GET') return res.writeHead(405).end()
+  if (req.method !== 'GET' && req.method !== 'HEAD') return res.writeHead(405).end()
   const reqPath = (req.url ?? '/').split('?')[0]
   if (reqPath === '/config.json') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-    res.end(JSON.stringify({ topic, remote: remoteUrl || null }))
+    res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ topic, remote: remoteUrl || null }))
     return
   }
-  if (serveStaticWeb(res, reqPath)) return
+  if (serveStaticWeb(res, reqPath, req.method)) return
   if (reqPath === '/') {
-    return json(res, 200, { name: 'HomeHub Backend', docs: '/docs', health: '/api/health', mqtt: '/mqtt' })
+    return json(res, 200, { name: 'HomeHub Backend', uiBuilt: false, docs: '/docs', health: '/api/health', mqtt: '/mqtt' })
   }
   res.writeHead(404).end('Không tìm thấy tài nguyên')
 })
