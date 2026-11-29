@@ -1,5 +1,9 @@
 node_modules
 mobile/dist
 mobile/.expo
+cloud/dist
+cloud/.expo
+backend/history.json
+broker/history.json
 *.log
 .DS_Store

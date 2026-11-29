@@ -1,15 +1,14 @@
 services:
+  # ── 1. Backend: MQTT Broker + REST API ───────────────────────────────────────
   - type: web
-    name: nha-thong-minh-mqtt
+    name: homehub-backend
     runtime: node
     plan: free
-    buildCommand: npm run render:build
-    startCommand: npm start
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: node server.mjs
     healthCheckPath: /api/health
-    autoDeploy: true
     envVars:
-      - key: NODE_ENV
-        value: production
       - key: HOME_TOPIC
         value: nhathongminh/esp32-ec2d91386fb37524
       - key: MQTT_REMOTE
@@ -22,3 +21,24 @@ services:
         value: demo@homehub.vn
       - key: DEMO_PASSWORD
         value: "123456"
+      # After first deploy, fill ALLOWED_ORIGINS with the cloud Render URL
+      # e.g. https://homehub-cloud.onrender.com
+      - key: ALLOWED_ORIGINS
+        value: ""
+
+  # ── 2. Cloud UI: Expo Web (served as static files via Node) ──────────────────
+  - type: web
+    name: homehub-cloud
+    runtime: node
+    plan: free
+    rootDir: cloud
+    buildCommand: npm install && npm run build:web
+    startCommand: node ../backend/server.mjs
+    healthCheckPath: /api/health
+    envVars:
+      # Fill these with the backend Render URL after first deploy
+      # e.g. https://homehub-backend.onrender.com
+      - key: EXPO_PUBLIC_API_URL
+        value: ""
+      - key: EXPO_PUBLIC_MQTT_URL
+        value: ""

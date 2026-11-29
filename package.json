@@ -5,15 +5,11 @@
   "type": "module",
   "engines": { "node": ">=22" },
   "scripts": {
-    "start": "node broker/server.mjs",
+    "start": "node backend/server.mjs",
+    "backend": "npm --prefix backend start",
+    "cloud": "npm --prefix cloud start",
     "mobile": "npm --prefix mobile start",
-    "build:web": "npm --prefix mobile run build:web",
-    "postinstall": "node -e \"if((process.env.RENDER==='true'||process.env.BUILD_WEB==='true')&&process.env.SKIP_POSTINSTALL_WEB!=='1'){import('node:child_process').then(c=>c.execSync('npm --prefix mobile install && npm --prefix mobile run build:web',{stdio:'inherit'}))}\"",
-    "render:build": "SKIP_POSTINSTALL_WEB=1 npm install && npm --prefix mobile install && npm --prefix mobile run build:web"
-  },
-  "dependencies": {
-    "aedes": "0.51.3",
-    "mqtt": "5.16.1",
-    "ws": "8.21.0"
+    "build:web": "npm --prefix cloud run build:web",
+    "render:build": "npm --prefix backend install && npm --prefix cloud install && npm --prefix cloud run build:web"
   }
 }
