@@ -1,0 +1,78 @@
+{
+  "currentDate": "2026-12-07",
+  "lastAccruedAt": 1796626287118,
+  "baseWhToday": 997.6129933333366,
+  "devices": {
+    "lamp": {
+      "isOn": true,
+      "minutesToday": 341.47158333333266,
+      "whToday": 85.36789583333317
+    },
+    "fan": {
+      "isOn": true,
+      "minutesToday": 366.4712999999997,
+      "whToday": 305.3927500000005
+    },
+    "door": {
+      "isOn": false,
+      "minutesToday": 12.000216666666669,
+      "whToday": 2.0000361111111107
+    },
+    "arm": {
+      "isOn": true,
+      "minutesToday": 636.4724499999971,
+      "whToday": 53.03937083333315
+    }
+  },
+  "days": [
+    {
+      "date": "2026-12-01",
+      "labelVi": "T3",
+      "labelEn": "Tue",
+      "kwh": 1.08,
+      "costVnd": 2700
+    },
+    {
+      "date": "2026-12-02",
+      "labelVi": "T4",
+      "labelEn": "Wed",
+      "kwh": 1.34,
+      "costVnd": 3350
+    },
+    {
+      "date": "2026-12-03",
+      "labelVi": "T5",
+      "labelEn": "Thu",
+      "kwh": 0.96,
+      "costVnd": 2400
+    },
+    {
+      "date": "2026-12-04",
+      "labelVi": "T6",
+      "labelEn": "Fri",
+      "kwh": 1.48,
+      "costVnd": 3700
+    },
+    {
+      "date": "2026-12-05",
+      "labelVi": "T7",
+      "labelEn": "Sat",
+      "kwh": 1.18,
+      "costVnd": 2950
+    },
+    {
+      "date": "2026-12-06",
+      "labelVi": "CN",
+      "labelEn": "Sun",
+      "kwh": 1.52,
+      "costVnd": 3800
+    },
+    {
+      "date": "2026-12-07",
+      "labelVi": "T2",
+      "labelEn": "Mon",
+      "kwh": 1.44,
+      "costVnd": 3600
+    }
+  ]
+}

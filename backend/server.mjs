@@ -1,7 +1,7 @@
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createTcpServer } from 'node:net'
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,6 +11,7 @@ import { WebSocketServer, createWebSocketStream } from 'ws'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const historyFile = join(__dirname, 'history.json')
+const energyFile = join(__dirname, 'energy.json')
 const webDistDir = resolve(__dirname, '..', 'cloud', 'dist')
 const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -75,12 +76,325 @@ const chatMessages = [
     at: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
   },
 ]
+const TARIFF_VND_PER_KWH = 2500
+const BASE_STANDBY_WATTS = 8
+const DEVICE_WATTS = {
+  lamp: 15,
+  fan: 50,
+  door: 10,
+  arm: 5,
+}
+const ENERGY_DEVICE_IDS = ['lamp', 'fan', 'door', 'arm']
+const VI_WEEKDAYS = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7']
+const EN_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+
+function formatLocalDate(dateObj = new Date()) {
+  const y = dateObj.getFullYear()
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0')
+  const d = String(dateObj.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function getWeekdayLabels(dateObj) {
+  const dow = dateObj.getDay()
+  return { labelVi: VI_WEEKDAYS[dow], labelEn: EN_WEEKDAYS[dow] }
+}
+
+function createSeededEnergyState(now = Date.now()) {
+  const todayDateObj = new Date(now)
+  const todayKey = formatLocalDate(todayDateObj)
+  const pastSeedKwh = [1.08, 1.34, 0.96, 1.48, 1.18, 1.52]
+  const days = []
+  for (let i = 0; i < 6; i++) {
+    const d = new Date(todayDateObj)
+    d.setDate(todayDateObj.getDate() - (6 - i))
+    const kwh = pastSeedKwh[i]
+    days.push({
+      date: formatLocalDate(d),
+      ...getWeekdayLabels(d),
+      kwh,
+      costVnd: Math.round(kwh * TARIFF_VND_PER_KWH),
+    })
+  }
+  const seededDevices = {
+    lamp: { isOn: true, minutesToday: 185, whToday: 46.25 },
+    fan: { isOn: true, minutesToday: 210, whToday: 175.0 },
+    door: { isOn: false, minutesToday: 12, whToday: 2.0 },
+    arm: { isOn: true, minutesToday: 480, whToday: 40.0 },
+  }
+  const baseWhToday = 976.75
+  const totalWhToday = baseWhToday + 46.25 + 175.0 + 2.0 + 40.0
+  const todayKwh = Number((totalWhToday / 1000).toFixed(2))
+  days.push({
+    date: todayKey,
+    ...getWeekdayLabels(todayDateObj),
+    kwh: todayKwh,
+    costVnd: Math.round(todayKwh * TARIFF_VND_PER_KWH),
+  })
+  return {
+    currentDate: todayKey,
+    lastAccruedAt: now,
+    baseWhToday,
+    devices: seededDevices,
+    days,
+  }
+}
+
+let energyState = null
+let lastEnergySaveAt = 0
+
+function loadOrSeedEnergyState() {
+  const now = Date.now()
+  if (existsSync(energyFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(energyFile, 'utf8'))
+      if (parsed && typeof parsed === 'object' && parsed.devices && Array.isArray(parsed.days)) {
+        for (const id of ENERGY_DEVICE_IDS) {
+          const d = parsed.devices[id] || {}
+          parsed.devices[id] = {
+            isOn: Boolean(d.isOn),
+            minutesToday: Number.isFinite(d.minutesToday) ? d.minutesToday : 0,
+            whToday: Number.isFinite(d.whToday) ? d.whToday : 0,
+          }
+        }
+        parsed.baseWhToday = Number.isFinite(parsed.baseWhToday) ? parsed.baseWhToday : 400
+        parsed.lastAccruedAt = now
+        energyState = parsed
+        accrueEnergy(now, true)
+        return
+      }
+    } catch {}
+  }
+  energyState = createSeededEnergyState(now)
+  try {
+    writeFileSync(energyFile, JSON.stringify(energyState, null, 2))
+    lastEnergySaveAt = now
+  } catch {}
+}
+
+function saveEnergyState(force = false) {
+  const now = Date.now()
+  if (!force && now - lastEnergySaveAt < 10000) return
+  lastEnergySaveAt = now
+  writeFile(energyFile, JSON.stringify(energyState, null, 2)).catch(() => {})
+}
+
+function ensureSevenDayWindow(todayDateObj) {
+  const todayKey = formatLocalDate(todayDateObj)
+  const existingByDate = new Map()
+  for (const item of energyState.days || []) {
+    if (item && typeof item.date === 'string') existingByDate.set(item.date, item)
+  }
+  const fallbackKwh = [1.05, 1.28, 0.98, 1.42, 1.15, 1.36]
+  const nextDays = []
+  for (let i = 0; i < 6; i++) {
+    const d = new Date(todayDateObj)
+    d.setDate(todayDateObj.getDate() - (6 - i))
+    const key = formatLocalDate(d)
+    const found = existingByDate.get(key)
+    const kwh = found && Number.isFinite(found.kwh) ? Number(found.kwh.toFixed(2)) : fallbackKwh[i]
+    nextDays.push({
+      date: key,
+      ...getWeekdayLabels(d),
+      kwh,
+      costVnd: Math.round(kwh * TARIFF_VND_PER_KWH),
+    })
+  }
+  const todayFound = existingByDate.get(todayKey)
+  const initKwh = todayFound && Number.isFinite(todayFound.kwh) ? Number(todayFound.kwh.toFixed(2)) : 0
+  nextDays.push({
+    date: todayKey,
+    ...getWeekdayLabels(todayDateObj),
+    kwh: initKwh,
+    costVnd: Math.round(initKwh * TARIFF_VND_PER_KWH),
+  })
+  energyState.days = nextDays
+}
+
+function accrueEnergy(now = Date.now(), forceSave = false) {
+  if (!energyState) loadOrSeedEnergyState()
+  const nowDate = new Date(now)
+  const todayKey = formatLocalDate(nowDate)
+
+  if (energyState.currentDate !== todayKey) {
+    ensureSevenDayWindow(nowDate)
+    energyState.currentDate = todayKey
+    energyState.baseWhToday = 240
+    for (const id of ENERGY_DEVICE_IDS) {
+      energyState.devices[id].minutesToday = 0
+      energyState.devices[id].whToday = 0
+    }
+    energyState.lastAccruedAt = now
+    forceSave = true
+  } else {
+    if (!Array.isArray(energyState.days) || energyState.days.length !== 7 || energyState.days[6]?.date !== todayKey) {
+      ensureSevenDayWindow(nowDate)
+    }
+    const rawElapsedMs = Math.max(0, now - (energyState.lastAccruedAt || now))
+    const elapsedMs = Math.min(rawElapsedMs, 5 * 60 * 1000)
+    if (elapsedMs > 0) {
+      const elapsedMinutes = elapsedMs / 60000
+      const elapsedHours = elapsedMs / 3600000
+      for (const id of ENERGY_DEVICE_IDS) {
+        const dev = energyState.devices[id]
+        if (dev.isOn) {
+          dev.minutesToday += elapsedMinutes
+          dev.whToday += DEVICE_WATTS[id] * elapsedHours
+        }
+      }
+      energyState.baseWhToday = (energyState.baseWhToday || 0) + BASE_STANDBY_WATTS * elapsedHours
+      energyState.lastAccruedAt = now
+    }
+  }
+
+  const devicesWh = ENERGY_DEVICE_IDS.reduce((sum, id) => sum + (energyState.devices[id]?.whToday || 0), 0)
+  const totalWhToday = (energyState.baseWhToday || 0) + devicesWh
+  const todayKwh = Number((totalWhToday / 1000).toFixed(2))
+  const todayCostVnd = Math.round(todayKwh * TARIFF_VND_PER_KWH)
+  const lastDay = energyState.days[energyState.days.length - 1]
+  if (lastDay && lastDay.date === todayKey) {
+    lastDay.kwh = todayKwh
+    lastDay.costVnd = todayCostVnd
+  }
+  saveEnergyState(forceSave)
+}
+
+function applyDeviceStateToEnergy(partialStates) {
+  accrueEnergy(Date.now(), false)
+  let changed = false
+  for (const id of ENERGY_DEVICE_IDS) {
+    if (typeof partialStates[id] === 'boolean' && energyState.devices[id].isOn !== partialStates[id]) {
+      energyState.devices[id].isOn = partialStates[id]
+      changed = true
+    }
+  }
+  if (changed) saveEnergyState(true)
+}
+
+function applyCommandToEnergy(device, rawValue) {
+  const val = String(rawValue ?? '').trim().toUpperCase()
+  if (device === 'lamp' || device === 'fan') {
+    if (val === 'ON') applyDeviceStateToEnergy({ [device]: true })
+    else if (val === 'OFF') applyDeviceStateToEnergy({ [device]: false })
+    else if (val === 'AUTO' && latestState && typeof latestState[device] === 'boolean') {
+      applyDeviceStateToEnergy({ [device]: Boolean(latestState[device]) })
+    }
+  } else if (device === 'door') {
+    if (val === 'OPEN' || val.startsWith('OPEN:')) applyDeviceStateToEnergy({ door: true })
+    else if (val === 'CLOSE') applyDeviceStateToEnergy({ door: false })
+  } else if (device === 'arm') {
+    if (val === 'ON') applyDeviceStateToEnergy({ arm: true })
+    else if (val === 'OFF') applyDeviceStateToEnergy({ arm: false })
+    else if (val === 'AUTO' && latestState && typeof latestState.armed === 'boolean') {
+      applyDeviceStateToEnergy({ arm: Boolean(latestState.armed) })
+    }
+  }
+}
+
+function getEnergySnapshot() {
+  accrueEnergy(Date.now(), false)
+  const devices = ENERGY_DEVICE_IDS.map((id) => {
+    const dev = energyState.devices[id]
+    return {
+      id,
+      watts: DEVICE_WATTS[id],
+      isOn: Boolean(dev.isOn),
+      minutesToday: Math.round(dev.minutesToday),
+      whToday: Number(dev.whToday.toFixed(2)),
+    }
+  })
+  const activePowerWatts = devices.reduce((sum, d) => sum + (d.isOn ? d.watts : 0), 0)
+  const days = energyState.days.map((d) => ({
+    date: d.date,
+    labelVi: d.labelVi,
+    labelEn: d.labelEn,
+    kwh: Number(d.kwh.toFixed(2)),
+    costVnd: Math.round(d.costVnd),
+  }))
+  const todayItem = days[days.length - 1]
+  const todayKwh = todayItem ? todayItem.kwh : 0
+  const todayCostVnd = Math.round(todayKwh * TARIFF_VND_PER_KWH)
+  const avgDailyKwh = days.length > 0 ? days.reduce((s, d) => s + d.kwh, 0) / days.length : todayKwh
+  const monthEstimateKwh = Number((avgDailyKwh * 30).toFixed(1))
+  const monthEstimateVnd = Math.round(monthEstimateKwh * TARIFF_VND_PER_KWH)
+
+  const tips = []
+  if (activePowerWatts >= 50 && latestState && latestState.motion === false) {
+    tips.push({
+      vi: 'Quạt đang chạy công suất cao khi không có người trong phòng. Chuyển sang chế độ Tự động (AUTO) giúp tiết kiệm khoảng 25% điện năng.',
+      en: 'High-power fan is running with no motion detected. Switching to AUTO mode can save ~25% energy.',
+    })
+  }
+  if (devices.find((d) => d.id === 'fan')?.isOn) {
+    tips.push({
+      vi: 'Quạt thông minh (50W) chiếm phần lớn công suất tải hiện tại — cài ngưỡng tự động 29°C để tối ưu hóa tiền điện.',
+      en: 'Smart fan (50W) accounts for most of the active draw — set auto cooling threshold to 29°C to cut daily cost.',
+    })
+  }
+  tips.push({
+    vi: 'Sử dụng kịch bản "Ra ngoài" hoặc giọng nói "Tắt hết" trước khi rời nhà để ngắt toàn bộ đèn và quạt.',
+    en: 'Use the "Away" scene or say "Turn off all" before leaving home to shut off idle lights and fans.',
+  })
+  tips.push({
+    vi: 'Bật đèn chế độ Tự động theo cảm biến ánh sáng giúp giảm trung bình 2–3 giờ chiếu sáng thừa mỗi ngày.',
+    en: 'Enabling light AUTO mode with the ambient lux sensor saves 2–3 hours of unnecessary lighting per day.',
+  })
+
+  return {
+    tariffVndPerKwh: TARIFF_VND_PER_KWH,
+    todayKwh,
+    todayCostVnd,
+    monthEstimateKwh,
+    monthEstimateVnd,
+    activePowerWatts,
+    devices,
+    days,
+    tips: tips.slice(0, 3),
+  }
+}
+
+const SPOKEN_DIGITS = {
+  khong: '0', zero: '0', oh: '0',
+  mot: '1', one: '1',
+  hai: '2', two: '2',
+  ba: '3', three: '3',
+  bon: '4', tu: '4', four: '4',
+  nam: '5', five: '5',
+  sau: '6', six: '6',
+  bay: '7', seven: '7',
+  tam: '8', eight: '8',
+  chin: '9', nine: '9',
+}
+
+function extractVoicePin(rawText, normalizedQ) {
+  const cleaned = rawText.replace(/[.,!?;:'"()[\]{}]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const tokens = cleaned.split(' ').filter(Boolean)
+  const qTokens = normalizedQ.split(' ').filter(Boolean)
+  const stopWords = /^(mo|cua|chinh|khoa|ma|pin|so|open|unlock|the|main|door|code|with|bang|la)$/i
+  const lastToken = tokens.length >= 2 ? tokens[tokens.length - 1] : ''
+  const lastQToken = qTokens.length >= 2 ? qTokens[qTokens.length - 1] : ''
+  if (lastToken && !stopWords.test(lastQToken) && !(lastQToken in SPOKEN_DIGITS)) {
+    return lastToken
+  }
+  const digitChars = []
+  for (let i = qTokens.length - 1; i >= 0; i--) {
+    const w = qTokens[i]
+    if (w in SPOKEN_DIGITS) digitChars.unshift(SPOKEN_DIGITS[w])
+    else if (/^\d+$/.test(w)) digitChars.unshift(w)
+    else if (digitChars.length > 0) break
+  }
+  if (digitChars.length > 0) return digitChars.join('')
+  return lastToken && !stopWords.test(lastQToken) ? lastToken : ''
+}
+
 function handleAssistantChat(email, rawText, lang = 'vi') {
   const q = rawText
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/đ/g, 'd')
+    .replace(/[.,!?;:'"()[\]{}]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim()
   const en = lang === 'en'
   const lastHist = sensorHistory[sensorHistory.length - 1]
@@ -94,135 +408,202 @@ function handleAssistantChat(email, rawText, lang = 'vi') {
       return {
         text: en
           ? 'Only the Home Owner can change security arm or alarm settings.'
-          : 'Chỉ tài khoản Chủ nhà mới có quyền bật/tắt bảo vệ hoặc còi báo động.',
+          : 'Chỉ tài khoản Chủ nhà mới có quyền bật hoặc tắt chế độ bảo vệ và còi báo động.',
       }
     }
     if (!localBridge?.connected) {
-      return { text: en ? 'MQTT bridge is disconnected right now.' : 'Cầu nối MQTT nội bộ chưa kết nối.' }
+      return { text: en ? 'MQTT bridge is disconnected right now.' : 'Cầu nối MQTT nội bộ hiện chưa kết nối.' }
     }
     localBridge.publish(`${topic}/cmd/${device}`, String(value))
+    applyCommandToEnergy(device, value)
     addEvent(`${email} (Chat): ${device}:${value}`)
     return {
-      text: (en ? enMsg : viMsg) + (!live ? (en ? ' (Note: ESP32 is currently offline.)' : ' (Lưu ý: ESP32 hiện chưa gửi trạng thái trực tuyến.)') : ''),
+      text: en ? enMsg : viMsg,
       executedCommand: { device, value },
     }
   }
 
-  // 1. Door unlock / close
-  if (/(mo cua|open door|unlock)/.test(q)) {
-    const pinMatch = rawText.match(/\b(\S{4,12})\b(?=[^]*$)/)
-    const tokens = rawText.trim().split(/\s+/)
-    const candidate = tokens.length >= 2 ? tokens[tokens.length - 1] : ''
-    if (!candidate || /^(cua|door|mo|open)$/i.test(candidate)) {
+  const execMultiCmd = (steps, sceneValue, viMsg, enMsg) => {
+    if (!localBridge?.connected) {
+      return { text: en ? 'MQTT bridge is disconnected right now.' : 'Cầu nối MQTT nội bộ hiện chưa kết nối.' }
+    }
+    const owner = isOwner(email)
+    let executedAny = false
+    for (const [device, value] of steps) {
+      if (!owner && ['arm', 'alarm', 'config'].includes(device)) continue
+      localBridge.publish(`${topic}/cmd/${device}`, String(value))
+      applyCommandToEnergy(device, value)
+      executedAny = true
+    }
+    if (!executedAny) {
       return {
         text: en
-          ? 'Door unlock requires your PIN. Try typing: "open door 1234" or tap the Main Door tile.'
-          : 'Mở cửa cần mật khẩu PIN. Hãy nhắn kèm mã (ví dụ: "mở cửa 1234") hoặc bấm vào ô Cửa chính.',
+          ? 'Only the Home Owner can trigger security actions.'
+          : 'Chỉ tài khoản Chủ nhà mới có quyền thực hiện thao tác an ninh này.',
+      }
+    }
+    addEvent(`${email} (Chat): ${sceneValue}`)
+    return {
+      text: en ? enMsg : viMsg,
+      executedCommand: { device: 'scene', value: sceneValue },
+    }
+  }
+
+  // 1. Door unlock / close
+  if (/\b(mo cua|mo khoa cua|open door|open the door|open main door|unlock door|unlock the door|unlock main door|unlock)\b/.test(q)) {
+    const candidate = extractVoicePin(rawText, q)
+    if (!candidate) {
+      return {
+        text: en
+          ? 'Door unlock requires your PIN. Try saying: "open door 1234".'
+          : 'Mở cửa cần mã PIN. Hãy nói kèm mật khẩu, ví dụ: "mở cửa 1234".',
       }
     }
     if (candidate !== doorPin) {
       addEvent(`${email} (Chat) nhập sai PIN mở cửa`)
-      return { text: en ? 'Incorrect Door PIN. Door remains locked.' : 'Mật khẩu mở cửa không đúng, cửa vẫn đang khóa.' }
+      return { text: en ? 'Incorrect Door PIN. The main door remains locked.' : 'Mã PIN không đúng, cửa chính vẫn đang khóa.' }
     }
-    if (!localBridge?.connected) return { text: en ? 'MQTT bridge offline.' : 'Bridge MQTT chưa kết nối.' }
+    if (!localBridge?.connected) return { text: en ? 'MQTT bridge offline.' : 'Cầu nối MQTT chưa kết nối.' }
     localBridge.publish(`${topic}/cmd/door`, `OPEN:${doorPin}`)
+    applyCommandToEnergy('door', 'OPEN')
     addEvent(`${email} mở cửa qua Trợ lý`)
     return {
-      text: en ? 'PIN verified! Unlocking main door now.' : 'Đã xác nhận đúng mã PIN! Đang gửi lệnh mở cửa chính.',
+      text: en ? 'PIN verified. Unlocking the main door now.' : 'Đã xác nhận mã PIN. Đang mở cửa chính.',
       executedCommand: { device: 'door', value: 'OPEN' },
     }
   }
-  if (/(dong cua|close door|lock door)/.test(q)) {
-    return execCmd('door', 'CLOSE', 'Đã gửi lệnh đóng cửa chính.', 'Sent command to close the main door.')
+  if (/\b(dong cua|khoa cua|close door|close the door|close main door|lock door|lock the door|lock main door)\b/.test(q)) {
+    return execCmd('door', 'CLOSE', 'Đã đóng cửa chính.', 'Closed the main door.')
   }
 
-  // 2. Scenes
-  if (/(che do ngu|di ngu|sleep mode|bedtime)/.test(q)) {
-    execCmd('lamp', 'AUTO', '', '')
-    execCmd('fan', 'OFF', '', '')
-    return execCmd('arm', 'ON', 'Đã bật chế độ Đi ngủ: đèn tự động, tắt quạt và bật bảo vệ.', 'Sleep mode enabled: auto lamp, fan off, security armed.')
+  // 2. All-off / All-on & Scenes
+  if (/\b(tat het|tat tat ca|tat toan bo|tat moi thu|turn off all|turn all off|turn everything off|all off|shut off all)\b/.test(q)) {
+    return execMultiCmd(
+      [['lamp', 'OFF'], ['fan', 'OFF'], ['door', 'CLOSE']],
+      'ALL_OFF',
+      'Đã tắt toàn bộ đèn, quạt và đóng cửa chính.',
+      'Turned off all lights and fans, and closed the main door.'
+    )
   }
-  if (/(ra ngoai|away mode)/.test(q)) {
-    execCmd('lamp', 'OFF', '', '')
-    execCmd('fan', 'OFF', '', '')
-    execCmd('door', 'CLOSE', '', '')
-    return execCmd('arm', 'ON', 'Đã bật chế độ Ra ngoài: tắt đèn, tắt quạt, đóng cửa và bật bảo vệ.', 'Away mode enabled: all off, door closed, armed.')
+  if (/\b(bat het|bat tat ca|mo het|turn on all|turn all on|all on)\b/.test(q)) {
+    return execMultiCmd(
+      [['lamp', 'ON'], ['fan', 'ON']],
+      'ALL_ON',
+      'Đã bật đèn và quạt thông minh.',
+      'Turned on the smart light and fan.'
+    )
   }
-  if (/(o nha|at home|ve nha)/.test(q)) {
-    execCmd('lamp', 'AUTO', '', '')
-    execCmd('fan', 'AUTO', '', '')
-    return execCmd('arm', 'OFF', 'Đã bật chế độ Ở nhà: đèn và quạt tự động, tắt bảo vệ.', 'At Home mode enabled: auto light & fan, disarmed.')
+  if (/\b(che do ngu|di ngu|ngu ngon|sleep mode|bedtime|good night|goodnight|go to sleep)\b/.test(q)) {
+    return execMultiCmd(
+      [['lamp', 'AUTO'], ['fan', 'OFF'], ['arm', 'ON']],
+      'SLEEP',
+      'Đã bật chế độ Đi ngủ: đèn tự động, tắt quạt và kích hoạt bảo vệ.',
+      'Sleep mode enabled: light on auto, fan off, and security armed.'
+    )
+  }
+  if (/\b(ra ngoai|di vang|roi nha|che do ra ngoai|away mode|leaving home|i am leaving|im leaving)\b/.test(q)) {
+    return execMultiCmd(
+      [['lamp', 'OFF'], ['fan', 'OFF'], ['door', 'CLOSE'], ['arm', 'ON']],
+      'AWAY',
+      'Đã bật chế độ Ra ngoài: tắt đèn, tắt quạt, đóng cửa và bật bảo vệ.',
+      'Away mode enabled: lights and fan off, door closed, and security armed.'
+    )
+  }
+  if (/\b(o nha|ve nha|da ve nha|che do o nha|at home|home mode|i am home|im home)\b/.test(q)) {
+    return execMultiCmd(
+      [['lamp', 'AUTO'], ['fan', 'AUTO'], ['arm', 'OFF']],
+      'AT_HOME',
+      'Đã bật chế độ Ở nhà: đèn và quạt tự động, tắt bảo vệ.',
+      'At Home mode enabled: auto light and fan, security disarmed.'
+    )
+  }
+  if (/\b(thu gian|che do thu gian|relax mode|relax)\b/.test(q)) {
+    return execMultiCmd(
+      [['lamp', 'ON'], ['fan', 'AUTO']],
+      'RELAX',
+      'Đã bật chế độ Thư giãn: bật đèn ấm áp và quạt tự động.',
+      'Relax mode enabled: cozy light on and fan set to auto.'
+    )
   }
 
   // 3. Individual device controls
-  if (/(bat den|mo den|turn on light|light on|lamp on)/.test(q)) {
+  if (/\b(den tu dong|che do den tu dong|lamp auto|light auto|auto light|auto lamp)\b/.test(q)) {
+    return execCmd('lamp', 'AUTO', 'Đã chuyển đèn sang chế độ tự động.', 'Switched the main light to Auto mode.')
+  }
+  if (/\b(bat den|bat den len|mo den|mo den len|cho den sang|turn on light|turn on the light|turn light on|turn the light on|lights on|light on|lamp on|switch on light)\b/.test(q)) {
     return execCmd('lamp', 'ON', 'Đã bật đèn chính.', 'Turned on the main light.')
   }
-  if (/(tat den|turn off light|light off|lamp off)/.test(q)) {
+  if (/\b(tat den|tat den di|turn off light|turn off the light|turn light off|turn the light off|lights off|light off|lamp off|switch off light)\b/.test(q)) {
     return execCmd('lamp', 'OFF', 'Đã tắt đèn chính.', 'Turned off the main light.')
   }
-  if (/(den tu dong|lamp auto|light auto)/.test(q)) {
-    return execCmd('lamp', 'AUTO', 'Đã chuyển đèn sang chế độ Tự động.', 'Switched light to Auto mode.')
+  if (/\b(quat tu dong|che do quat tu dong|fan auto|auto fan)\b/.test(q)) {
+    return execCmd('fan', 'AUTO', 'Đã chuyển quạt sang chế độ tự động.', 'Switched the smart fan to Auto mode.')
   }
-  if (/(bat quat|mo quat|turn on fan|fan on)/.test(q)) {
+  if (/\b(bat quat|bat quat len|mo quat|mo quat len|cho quat chay|turn on fan|turn on the fan|turn fan on|turn the fan on|fan on|switch on fan)\b/.test(q)) {
     return execCmd('fan', 'ON', 'Đã bật quạt gió.', 'Turned on the smart fan.')
   }
-  if (/(tat quat|turn off fan|fan off)/.test(q)) {
+  if (/\b(tat quat|tat quat di|turn off fan|turn off the fan|turn fan off|turn the fan off|fan off|switch off fan)\b/.test(q)) {
     return execCmd('fan', 'OFF', 'Đã tắt quạt gió.', 'Turned off the smart fan.')
   }
-  if (/(quat tu dong|fan auto)/.test(q)) {
-    return execCmd('fan', 'AUTO', 'Đã chuyển quạt sang chế độ Tự động.', 'Switched fan to Auto mode.')
+  if (/\b(bat bao ve|bat an ninh|bat chong trom|kich hoat bao ve|arm home|arm security|enable security|turn on security)\b/.test(q)) {
+    return execCmd('arm', 'ON', 'Đã bật hệ thống bảo vệ ngôi nhà.', 'Home security system armed.')
   }
-  if (/(bat bao ve|arm home|arm security)/.test(q)) {
-    return execCmd('arm', 'ON', 'Đã bật chế độ bảo vệ ngôi nhà.', 'Security system armed.')
+  if (/\b(tat bao ve|tat an ninh|tat chong trom|go bao ve|disarm|disarm home|disarm security|disable security|turn off security)\b/.test(q)) {
+    return execCmd('arm', 'OFF', 'Đã tắt chế độ bảo vệ.', 'Home security system disarmed.')
   }
-  if (/(tat bao ve|disarm)/.test(q)) {
-    return execCmd('arm', 'OFF', 'Đã tắt chế độ bảo vệ.', 'Security system disarmed.')
-  }
-  if (/(tat coi|mute|stop alarm)/.test(q)) {
-    return execCmd('alarm', 'OFF', 'Đã tắt còi báo động.', 'Alarm muted.')
+  if (/\b(tat coi|tat bao dong|im lang|mute|mute alarm|stop alarm|turn off alarm)\b/.test(q)) {
+    return execCmd('alarm', 'OFF', 'Đã tắt còi báo động.', 'Siren alarm muted.')
   }
 
-  // 4. Sensor & status queries
-  if (/(nhiet do|nong|lanh|temp)/.test(q)) {
-    if (typeof tempVal !== 'number') return { text: en ? 'No temperature reading yet.' : 'Chưa có dữ liệu nhiệt độ từ ESP32.' }
-    const suffix = live ? (en ? ' (live)' : ' (trực tiếp)') : en ? ` (last recorded at ${lastHist?.at})` : ` (mẫu lưu lúc ${lastHist?.at})`
-    return { text: en ? `Current indoor temperature is ${tempVal.toFixed(1)}°C${suffix}.` : `Nhiệt độ hiện tại trong nhà là ${tempVal.toFixed(1)}°C${suffix}.` }
+  // 4. Energy monitoring queries
+  if (/\b(tien dien|dien nang|tieu thu dien|muc tieu thu|cong suat|so dien|hoa don dien|bao nhieu w|bao nhieu kwh|energy|electricity|electric bill|electricity bill|power usage|power consumption|energy usage|power|watt|watts|kwh)\b/.test(q)) {
+    const snap = getEnergySnapshot()
+    return {
+      text: en
+        ? `Today's energy usage is ${snap.todayKwh} kWh, costing about ${snap.todayCostVnd.toLocaleString('en-US')} VND (monthly estimate: ${snap.monthEstimateVnd.toLocaleString('en-US')} VND). Active power draw is ${snap.activePowerWatts}W.`
+        : `Hôm nay nhà đã tiêu thụ ${snap.todayKwh} kWh, chi phí ước tính ${snap.todayCostVnd.toLocaleString('vi-VN')} đồng (dự kiến tháng khoảng ${snap.monthEstimateVnd.toLocaleString('vi-VN')} đồng). Công suất đang hoạt động là ${snap.activePowerWatts}W.`,
+    }
   }
-  if (/(do am|humid)/.test(q)) {
-    if (typeof humVal !== 'number') return { text: en ? 'No humidity reading yet.' : 'Chưa có dữ liệu độ ẩm từ ESP32.' }
-    const suffix = live ? '' : en ? ` (recorded ${lastHist?.at})` : ` (mẫu lúc ${lastHist?.at})`
+
+  // 5. Sensor & status queries
+  if (/\b(nhiet do|bao nhieu do|nong|lanh|temp|temperature|how hot|how warm)\b/.test(q)) {
+    if (typeof tempVal !== 'number') return { text: en ? 'No temperature reading yet.' : 'Chưa có dữ liệu nhiệt độ từ cảm biến.' }
+    const suffix = live ? '' : en ? ` (last recorded at ${lastHist?.at})` : ` (cập nhật lúc ${lastHist?.at})`
+    return { text: en ? `Current indoor temperature is ${tempVal.toFixed(1)}°C${suffix}.` : `Nhiệt độ trong nhà hiện tại là ${tempVal.toFixed(1)}°C${suffix}.` }
+  }
+  if (/\b(do am|am uot|humid|humidity)\b/.test(q)) {
+    if (typeof humVal !== 'number') return { text: en ? 'No humidity reading yet.' : 'Chưa có dữ liệu độ ẩm từ cảm biến.' }
+    const suffix = live ? '' : en ? ` (recorded at ${lastHist?.at})` : ` (cập nhật lúc ${lastHist?.at})`
     return { text: en ? `Indoor humidity is ${humVal}%${suffix}.` : `Độ ẩm trong nhà hiện là ${humVal}%${suffix}.` }
   }
-  if (/(anh sang|do sang|troi toi|light|lux)/.test(q)) {
+  if (/\b(anh sang|do sang|troi toi|cam bien sang|light|brightness|lux)\b/.test(q)) {
     if (typeof lightVal !== 'number') return { text: en ? 'No light sensor reading yet.' : 'Chưa có dữ liệu cảm biến ánh sáng.' }
-    return { text: en ? `Current light sensor value is ${lightVal}.` : `Cảm biến ánh sáng hiện đo được mức ${lightVal}.` }
+    return { text: en ? `Current ambient light reading is ${lightVal} lux.` : `Cảm biến ánh sáng hiện đo được mức ${lightVal}.` }
   }
-  if (/(trang thai|tinh hinh|bao cao|status|summary|nha the nao)/.test(q)) {
+  if (/\b(trang thai|trang thai nha|tinh hinh|bao cao|kiem tra nha|nha the nao|status|home status|house status|summary)\b/.test(q)) {
+    const snap = getEnergySnapshot()
+    const devMap = Object.fromEntries(snap.devices.map((d) => [d.id, d.isOn]))
     if (!live) {
+      const sensorPartVi = typeof tempVal === 'number' ? `${tempVal.toFixed(1)}°C, độ ẩm ${humVal ?? 0}%, ` : ''
+      const sensorPartEn = typeof tempVal === 'number' ? `${tempVal.toFixed(1)}°C, humidity ${humVal ?? 0}%, ` : ''
       return {
-        text:
-          typeof tempVal === 'number'
-            ? en
-              ? `ESP32 is currently offline. Last recorded sensor sample (${lastHist?.at}): ${tempVal.toFixed(1)}°C, humidity ${humVal ?? '—'}%.`
-              : `ESP32 hiện đang chờ kết nối. Dữ liệu gần nhất (${lastHist?.at}): ${tempVal.toFixed(1)}°C, độ ẩm ${humVal ?? '—'}%.`
-            : en
-              ? 'Waiting for telemetry from ESP32.'
-              : 'Đang chờ số liệu đầu tiên từ ESP32.',
+        text: en
+          ? `Home status: ${sensorPartEn}Light ${devMap.lamp ? 'ON' : 'OFF'}, Fan ${devMap.fan ? 'ON' : 'OFF'}, Door ${devMap.door ? 'OPEN' : 'CLOSED'}, Security ${devMap.arm ? 'ARMED' : 'OFF'}, active power ${snap.activePowerWatts}W.`
+          : `Trạng thái nhà: ${sensorPartVi}Đèn ${devMap.lamp ? 'đang bật' : 'đang tắt'}, Quạt ${devMap.fan ? 'đang bật' : 'đang tắt'}, Cửa ${devMap.door ? 'đang mở' : 'đã đóng'}, Bảo vệ ${devMap.arm ? 'đang bật' : 'đang tắt'}, công suất ${snap.activePowerWatts}W.`,
       }
     }
     return {
       text: en
-        ? `Home status (live): ${live.temperature}°C, humidity ${live.humidity}%, Light ${live.lamp ? 'ON' : 'OFF'}, Fan ${live.fan ? 'ON' : 'OFF'}, Door ${live.door ? 'OPEN' : 'CLOSED'}, Security ${live.armed ? 'ARMED' : 'OFF'}.`
-        : `Trạng thái nhà (trực tiếp): ${live.temperature}°C, độ ẩm ${live.humidity}%, Đèn ${live.lamp ? 'BẬT' : 'TẮT'}, Quạt ${live.fan ? 'BẬT' : 'TẮT'}, Cửa ${live.door ? 'MỞ' : 'ĐÓNG'}, Bảo vệ ${live.armed ? 'BẬT' : 'TẮT'}.`,
+        ? `Home status: ${live.temperature}°C, humidity ${live.humidity}%, Light ${live.lamp ? 'ON' : 'OFF'}, Fan ${live.fan ? 'ON' : 'OFF'}, Door ${live.door ? 'OPEN' : 'CLOSED'}, Security ${live.armed ? 'ARMED' : 'OFF'}, active power ${snap.activePowerWatts}W.`
+        : `Trạng thái nhà: ${live.temperature}°C, độ ẩm ${live.humidity}%, Đèn ${live.lamp ? 'đang bật' : 'đang tắt'}, Quạt ${live.fan ? 'đang bật' : 'đang tắt'}, Cửa ${live.door ? 'đang mở' : 'đã đóng'}, Bảo vệ ${live.armed ? 'đang bật' : 'đang tắt'}, công suất ${snap.activePowerWatts}W.`,
     }
   }
 
-  // 5. Default Help
+  // 6. Default Help
   return {
     text: en
-      ? 'I can check sensors & control devices! Try: "indoor temperature", "home status", "turn on light", "turn off fan", "open door 1234", or "sleep mode".'
-      : 'Mình có thể xem cảm biến & điều khiển thiết bị giúp bạn! Thử nhắn: "nhiệt độ", "trạng thái nhà", "bật đèn", "tắt quạt", "mở cửa 1234", hoặc "đi ngủ".',
+      ? 'I can check sensors, energy usage, and control devices by voice! Try saying: "energy usage", "indoor temperature", "turn on light", "turn on fan", "turn off all", "open door 1234", or "sleep mode".'
+      : 'Mình có thể kiểm tra cảm biến, tiền điện và điều khiển nhà bằng giọng nói! Thử nói: "tiền điện hôm nay", "nhiệt độ hiện tại", "bật đèn", "bật quạt lên", "tắt hết", "mở cửa 1234", hoặc "đi ngủ".',
   }
 }
 let sensorHistory = []
@@ -240,6 +621,8 @@ let pairingCode = process.env.PAIRING_CODE ?? 'HOME-2911'
 let doorPin = process.env.DOOR_PIN ?? '1234'
 let sharedHomeName = 'Nhà ESP32'
 const pairingTopic = topic
+loadOrSeedEnergyState()
+setInterval(() => accrueEnergy(Date.now(), false), 30000).unref()
 
 function recordHistory(parsed) {
   const now = Date.now()
@@ -357,6 +740,53 @@ const openApi = {
     Credentials: { type: 'object', required: ['email', 'password'], properties: { email: { type: 'string', format: 'email' }, password: { type: 'string', minLength: 6 } } },
     AuthResponse: { type: 'object', properties: { email: { type: 'string' }, accessToken: { type: 'string' } } },
     PairResponse: { type: 'object', properties: { topic: { type: 'string' }, name: { type: 'string' } } },
+    EnergyResponse: {
+      type: 'object',
+      properties: {
+        tariffVndPerKwh: { type: 'number', example: 2500 },
+        todayKwh: { type: 'number', example: 1.24 },
+        todayCostVnd: { type: 'number', example: 3100 },
+        monthEstimateKwh: { type: 'number', example: 37.2 },
+        monthEstimateVnd: { type: 'number', example: 93000 },
+        activePowerWatts: { type: 'number', example: 70 },
+        devices: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', enum: ['lamp', 'fan', 'door', 'arm'] },
+              watts: { type: 'number' },
+              isOn: { type: 'boolean' },
+              minutesToday: { type: 'number' },
+              whToday: { type: 'number' },
+            },
+          },
+        },
+        days: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              date: { type: 'string', example: '2026-12-07' },
+              labelVi: { type: 'string', example: 'T2' },
+              labelEn: { type: 'string', example: 'Mon' },
+              kwh: { type: 'number', example: 1.12 },
+              costVnd: { type: 'number', example: 2800 },
+            },
+          },
+        },
+        tips: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              vi: { type: 'string' },
+              en: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
   } },
   paths: {
     '/api/register': { post: { summary: 'Đăng ký tài khoản', requestBody: { required: true, content: { 'application/json': { schema: { '$ref': '#/components/schemas/Credentials' } } } }, responses: { 201: { description: 'Đã tạo tài khoản', content: { 'application/json': { schema: { '$ref': '#/components/schemas/AuthResponse' } } } }, 400: { description: 'Dữ liệu không hợp lệ' }, 409: { description: 'Email đã tồn tại' } } } },
@@ -376,6 +806,7 @@ const openApi = {
     '/api/devices': { get: { summary: 'Danh sách thiết bị', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Danh sách thiết bị' } } } },
     '/api/state': { get: { summary: 'Trạng thái mới nhất từ ESP32', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Dữ liệu cảm biến và thiết bị' } } } },
     '/api/history': { get: { summary: 'Lịch sử dữ liệu cảm biến từ trước đến hiện tại', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Danh sách điểm lịch sử cảm biến' } } } },
+    '/api/energy': { get: { summary: 'Theo dõi điện năng tiêu thụ, công suất tức thời và ước tính chi phí', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Thống kê điện năng hôm nay, 7 ngày gần nhất và từng thiết bị', content: { 'application/json': { schema: { '$ref': '#/components/schemas/EnergyResponse' } } } }, 401: { description: 'Chưa đăng nhập' } } } },
     '/api/door/unlock': { post: { summary: 'Mở cửa bằng mật khẩu PIN', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Đã mở cửa' }, 401: { description: 'Sai mật khẩu mở cửa' } } } },
     '/api/door/pin': { post: { summary: 'Đổi mật khẩu mở cửa (Chủ nhà)', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Đã đổi mật khẩu cửa' }, 401: { description: 'Sai mật khẩu cửa hiện tại' }, 403: { description: 'Chỉ Chủ nhà' } } } },
     '/api/events': { get: { summary: 'Nhật ký hoạt động', security: [{ bearerAuth: [] }], responses: { 200: { description: 'Danh sách sự kiện' } } } },
@@ -578,6 +1009,10 @@ const http = createHttpServer(async (req, res) => {
     if (!pairedEmail(req)) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
     return json(res, 200, { history: sensorHistory.slice(-30) })
   }
+  if ((req.url === '/api/energy' || req.url?.startsWith('/api/energy?')) && req.method === 'GET') {
+    if (!authenticatedEmail(req)) return json(res, 401, { error: 'Cần đăng nhập.' })
+    return json(res, 200, getEnergySnapshot())
+  }
   if (req.url === '/api/door/unlock' && req.method === 'POST') {
     const email = pairedEmail(req)
     if (!email) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
@@ -589,6 +1024,7 @@ const http = createHttpServer(async (req, res) => {
       }
       if (!localBridge?.connected) return json(res, 503, { error: 'Bridge MQTT nội bộ chưa kết nối.' })
       localBridge.publish(`${topic}/cmd/door`, `OPEN:${doorPin}`)
+      applyCommandToEnergy('door', 'OPEN')
       addEvent(`${email} đã mở cửa bằng mật khẩu`)
       return json(res, 200, { unlocked: true })
     } catch { return json(res, 400, { error: 'Dữ liệu mật khẩu cửa không hợp lệ.' }) }
@@ -612,14 +1048,15 @@ const http = createHttpServer(async (req, res) => {
     if (!pairedEmail(req)) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
     return json(res, 200, { messages: chatMessages })
   }
-  if (req.url === '/api/chat' && req.method === 'POST') {
+  if ((req.url === '/api/chat' || req.url?.startsWith('/api/chat?')) && req.method === 'POST') {
     const email = pairedEmail(req)
     if (!email) return json(res, 401, { error: 'Cần đăng nhập và ghép nối.' })
     try {
-      const { text, mode = 'bot', lang = 'vi' } = await readJson(req)
+      const { text, mode, channel, lang = 'vi' } = await readJson(req)
+      const effectiveMode = channel === 'family' || mode === 'family' ? 'family' : 'bot'
       const clean = String(text ?? '').trim().slice(0, 300)
       if (!clean) return json(res, 400, { error: 'Tin nhắn không được để trống.' })
-      if (mode === 'family') {
+      if (effectiveMode === 'family') {
         const stored = users.get(email)
         const msg = {
           id: `${Date.now()}-${randomBytes(3).toString('hex')}`,
@@ -637,7 +1074,13 @@ const http = createHttpServer(async (req, res) => {
         return json(res, 201, { ok: true, message: msg, messages: chatMessages })
       }
       const reply = handleAssistantChat(email, clean, lang)
-      return json(res, 200, { ok: true, reply })
+      return json(res, 200, {
+        ok: true,
+        channel: 'assistant',
+        reply,
+        text: reply.text,
+        executedCommand: reply.executedCommand ?? null,
+      })
     } catch { return json(res, 400, { error: 'Dữ liệu tin nhắn không hợp lệ.' }) }
   }
   if (req.url === '/api/command' && req.method === 'POST') {
@@ -662,6 +1105,7 @@ const http = createHttpServer(async (req, res) => {
       if (!isValidConfig && !valid[device]?.includes(value)) return json(res, 400, { error: 'device/value không hợp lệ.' })
       if (!localBridge?.connected) return json(res, 503, { error: 'Bridge MQTT nội bộ chưa kết nối.' })
       localBridge.publish(`${topic}/cmd/${device}`, value)
+      applyCommandToEnergy(device, value)
       addEvent(`${email} gửi lệnh ${device}:${value}`)
       return json(res, 202, { accepted: true, device, value })
     } catch { return json(res, 400, { error: 'Dữ liệu lệnh không hợp lệ.' }) }
@@ -721,33 +1165,47 @@ function startBridge() {
   const options = { keepalive: 20, connectTimeout: 6000, reconnectPeriod: 2500, queueQoSZero: false }
   const localHost = mqttHost === '0.0.0.0' ? '127.0.0.1' : mqttHost
   const local = mqtt.connect('mqtt://' + localHost + ':' + mqttPort, options)
-  const remote = mqtt.connect(remoteUrl, options)
+  const remote = remoteUrl ? mqtt.connect(remoteUrl, options) : null
   localBridge = local
   remoteBridge = remote
 
   local.on('connect', () => local.subscribe(commandTopic))
-  remote.on('connect', () => {
-    remoteConnected = true
-    console.log('Bridge MQTT đã kết nối: %s', remoteUrl)
-    remote.subscribe(stateTopic)
-    remote.publish(`${topic}/cmd/doorPin`, doorPin)
-  })
   local.on('message', (destination, payload, packet) => {
-    if (remote.connected && !packet.retain) remote.publish(destination, payload)
-  })
-  remote.on('message', (destination, payload, packet) => {
-    if (destination === stateTopic) {
-      try {
-        const parsed = JSON.parse(payload.toString())
-        latestState = { ...parsed, at: new Date().toISOString() }
-        recordHistory(parsed)
-      } catch { latestState = null }
+    const cmdPrefix = `${topic}/cmd/`
+    if (destination.startsWith(cmdPrefix)) {
+      const cmdDevice = destination.slice(cmdPrefix.length)
+      applyCommandToEnergy(cmdDevice, payload.toString())
     }
-    if (local.connected && !packet.retain) local.publish(destination, payload)
+    if (remote?.connected && !packet.retain) remote.publish(destination, payload)
   })
   local.on('error', (error) => console.error('Bridge nội bộ:', error.message))
-  remote.on('error', (error) => console.error('Bridge Wokwi:', error.message || error.code || error))
-  remote.on('close', () => { remoteConnected = false })
+
+  if (remote) {
+    remote.on('connect', () => {
+      remoteConnected = true
+      console.log('Bridge MQTT đã kết nối: %s', remoteUrl)
+      remote.subscribe(stateTopic)
+      remote.publish(`${topic}/cmd/doorPin`, doorPin)
+    })
+    remote.on('message', (destination, payload, packet) => {
+      if (destination === stateTopic) {
+        try {
+          const parsed = JSON.parse(payload.toString())
+          latestState = { ...parsed, at: new Date().toISOString() }
+          recordHistory(parsed)
+          applyDeviceStateToEnergy({
+            lamp: typeof parsed.lamp === 'boolean' ? parsed.lamp : undefined,
+            fan: typeof parsed.fan === 'boolean' ? parsed.fan : undefined,
+            door: typeof parsed.door === 'boolean' ? parsed.door : undefined,
+            arm: typeof parsed.armed === 'boolean' ? parsed.armed : typeof parsed.arm === 'boolean' ? parsed.arm : undefined,
+          })
+        } catch { latestState = null }
+      }
+      if (local.connected && !packet.retain) local.publish(destination, payload)
+    })
+    remote.on('error', (error) => console.error('Bridge Wokwi:', error.message || error.code || error))
+    remote.on('close', () => { remoteConnected = false })
+  }
 }
 
 for (const server of [tcp, http]) {
@@ -758,7 +1216,7 @@ for (const server of [tcp, http]) {
 }
 tcp.listen(mqttPort, mqttHost, () => {
   console.log('Broker MQTT: mqtt://%s:%s · %s', mqttHost, mqttPort, topic)
-  if (remoteUrl) startBridge()
+  startBridge()
 })
 http.listen(webPort, webHost, () => {
   console.log('API & MQTT WS: http://%s:%s', webHost, webPort)

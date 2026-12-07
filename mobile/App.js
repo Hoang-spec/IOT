@@ -20,6 +20,8 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons'
 import Svg, { Circle, Defs, Line, LinearGradient, Path, Stop } from 'react-native-svg'
 import { Buffer } from 'buffer'
 import mqtt from 'mqtt'
+import EnergySection from './EnergySection'
+import VoiceControl, { VoiceMicButton, VoiceQuickStrip, getSpeechRecognitionCtor } from './VoiceControl'
 
 global.Buffer = global.Buffer || Buffer
 
@@ -445,7 +447,7 @@ export default function App() {
     {
       id: 'bot-welcome',
       sender: 'bot',
-      text: 'Xin chào! Mình là Trợ lý HomeHub. Bạn có thể hỏi nhiệt độ, trạng thái nhà, hoặc nhắn "bật đèn", "tắt quạt", "mở cửa 1234".',
+      text: 'Xin chào! Mình là Trợ lý HomeHub. Bạn có thể bấm Mic để nói hoặc nhắn hỏi nhiệt độ, "tiền điện hôm nay", "bật đèn", "tắt quạt", "đi ngủ", "mở cửa 1234".',
       at: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
     },
   ])
@@ -453,6 +455,7 @@ export default function App() {
   const [chatLoading, setChatLoading] = useState(false)
   const [chatBusy, setChatBusy] = useState(false)
   const [unreadChat, setUnreadChat] = useState(0)
+  const [energySyncKey, setEnergySyncKey] = useState(0)
   const showChatRef = useRef(false)
   useEffect(() => {
     showChatRef.current = showChat
@@ -734,7 +737,8 @@ export default function App() {
     }
     setChatBusy(true)
     try {
-      const res = await apiPost('/api/chat', { text: clean, mode, lang }, authToken)
+      const channel = mode === 'family' ? 'family' : 'assistant'
+      const res = await apiPost('/api/chat', { channel, text: clean, mode, lang }, authToken)
       if (mode === 'family') {
         if (Array.isArray(res.messages)) setFamilyChat(res.messages)
       } else if (res.reply) {
@@ -747,6 +751,7 @@ export default function App() {
         setBotMessages((items) => [...items, botMsg].slice(-60))
         if (res.reply.executedCommand) {
           addLog(`${t('Trợ lý', 'Assistant')}: ${res.reply.executedCommand.device} → ${res.reply.executedCommand.value}`, 'cmd')
+          if (!state) setEnergySyncKey((k) => k + 1)
         }
       }
     } catch (e) {
@@ -757,6 +762,30 @@ export default function App() {
       }
     } finally {
       setChatBusy(false)
+    }
+  }
+
+  const handleVoiceBotExchange = ({ userText, replyText, at }) => {
+    const stamp = at || new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })
+    setBotMessages((items) =>
+      [
+        ...items,
+        { id: `vu-${Date.now()}`, sender: 'user', text: `🎙️ ${userText}`, at: stamp },
+        { id: `vb-${Date.now() + 1}`, sender: 'bot', text: replyText, at: stamp },
+      ].slice(-60)
+    )
+  }
+
+  const handleVoiceCommandExecuted = (executedCommand, freshState) => {
+    if (executedCommand?.device) {
+      addLog(`${t('Giọng nói', 'Voice')}: ${executedCommand.device} → ${executedCommand.value}`, 'cmd')
+    }
+    if (freshState && typeof freshState === 'object') {
+      const nowStr = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      setState(freshState)
+      setLastUpdatedAt(nowStr)
+    } else if (executedCommand?.device && !state) {
+      setEnergySyncKey((k) => k + 1)
     }
   }
 
@@ -1194,6 +1223,23 @@ export default function App() {
                     </View>
                   </View>
 
+                  <Section
+                    title={t('ĐIỀU KHIỂN GIỌNG NÓI', 'VOICE CONTROL')}
+                    caption={t('Nói tiếng Việt / Anh hoặc chạm mẫu', 'Speak VI / EN or tap sample')}
+                    largeMode={largeMode}
+                    theme={th}
+                  >
+                    <VoiceControl
+                      token={authToken}
+                      apiBaseUrl={DEFAULT_API}
+                      lang={lang}
+                      isDark={darkMode}
+                      largeMode={largeMode}
+                      onCommandExecuted={handleVoiceCommandExecuted}
+                      onBotExchange={handleVoiceBotExchange}
+                    />
+                  </Section>
+
                   <Section title={t('CHẾ ĐỘ NHANH', 'QUICK SCENES')} caption={t('Chạm để bật', 'Tap to apply')} largeMode={largeMode} theme={th}>
                     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.sceneScroll}>
                       {Object.entries(scenes).map(([name, info]) => {
@@ -1290,6 +1336,16 @@ export default function App() {
                   <Section title={t('BIỂU ĐỒ THEO DÕI', 'SENSOR TRENDS')} caption={`${history.length} ${t('lần đo gần nhất', 'samples')}`} largeMode={largeMode} theme={th}>
                     <SensorChart history={history} loading={historyLoading} metric={chartMetric} onChangeMetric={setChartMetric} largeMode={largeMode} theme={th} t={t} />
                   </Section>
+
+                  <EnergySection
+                    key={energySyncKey}
+                    token={authToken}
+                    apiBaseUrl={DEFAULT_API}
+                    latestState={state}
+                    lang={lang}
+                    isDark={darkMode}
+                    largeMode={largeMode}
+                  />
                 </FadeSlideIn>
               )}
 
@@ -1700,6 +1756,7 @@ export default function App() {
             t={t}
             sz={sz}
             lang={lang}
+            largeMode={largeMode}
             user={user}
             chatTab={chatTab}
             botMessages={botMessages}
@@ -3484,6 +3541,7 @@ function ChatModal({
   t,
   sz,
   lang,
+  largeMode = false,
   user,
   chatTab,
   botMessages,
@@ -3496,6 +3554,8 @@ function ChatModal({
 }) {
   const [draft, setDraft] = useState('')
   const [focused, setFocused] = useState(false)
+  const [showVoiceStrip, setShowVoiceStrip] = useState(false)
+  const [voiceHint, setVoiceHint] = useState('')
   const listRef = useRef(null)
   const reduceMotion = useReduceMotion()
   const anim = useRef(new Animated.Value(reduceMotion ? 1 : 0)).current
@@ -3529,8 +3589,8 @@ function ChatModal({
 
   const quickPrompts =
     lang === 'en'
-      ? ['Indoor temperature', 'Home status', 'Turn on light', 'Turn off fan', 'Open door 1234']
-      : ['Nhiệt độ bao nhiêu?', 'Trạng thái nhà', 'Bật đèn', 'Tắt quạt', 'Mở cửa 1234']
+      ? ['Energy usage today', 'Indoor temperature', 'Home status', 'Turn on light', 'Turn off fan', 'Sleep mode', 'Open door 1234']
+      : ['Tiền điện hôm nay', 'Nhiệt độ bao nhiêu?', 'Trạng thái nhà', 'Bật đèn', 'Tắt quạt', 'Đi ngủ', 'Mở cửa 1234']
 
   return (
     <Animated.View style={[chatStyles.overlay, { opacity: anim }]}>
@@ -3659,7 +3719,34 @@ function ChatModal({
           </ScrollView>
         )}
 
+        {showVoiceStrip && (
+          <VoiceQuickStrip
+            lang={lang}
+            isDark={th.dark}
+            largeMode={largeMode}
+            channel={chatTab === 'family' ? 'family' : 'assistant'}
+            speechSupported={Boolean(getSpeechRecognitionCtor())}
+            hintText={voiceHint}
+            onSelectPhrase={(phrase) => {
+              setDraft(phrase)
+              setShowVoiceStrip(false)
+            }}
+            onClose={() => setShowVoiceStrip(false)}
+          />
+        )}
+
         <View style={[chatStyles.inputBar, { borderTopColor: th.borderSoft }]}>
+          <VoiceMicButton
+            lang={lang}
+            isDark={th.dark}
+            disabled={busy}
+            onInterimTranscript={(txt) => setDraft(txt)}
+            onTranscript={(txt) => setDraft(txt)}
+            onFallbackToggle={(hint) => {
+              setVoiceHint(hint || '')
+              setShowVoiceStrip((v) => !v)
+            }}
+          />
           <View style={[chatStyles.inputWrap, { backgroundColor: th.cardAlt, borderColor: focused ? th.focusRing : th.border }]}>
             <TextInput
               value={draft}
@@ -3668,8 +3755,8 @@ function ChatModal({
               onBlur={() => setFocused(false)}
               placeholder={
                 chatTab === 'bot'
-                  ? t('Hỏi nhiệt độ hoặc ra lệnh (vd: bật đèn)…', 'Ask temp or command (e.g. light on)…')
-                  : t('Nhắn cho mọi người trong nhà…', 'Message your family…')
+                  ? t('Bấm Mic nói hoặc nhắn lệnh (vd: bật đèn)…', 'Tap Mic or type command (e.g. light on)…')
+                  : t('Bấm Mic nói hoặc nhắn cho gia đình…', 'Tap Mic or message your family…')
               }
               placeholderTextColor={th.muted}
               style={[chatStyles.input, { color: th.text, fontSize: sz(14) }]}
